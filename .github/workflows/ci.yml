@@ -102,8 +102,9 @@ jobs:
         run: |
           ./venv/bin/python tests/test_core.py
           ./venv/bin/python tests/test_dictation.py
-      - name: macOS UI unchanged by this commit (add [mac-ui-change] to the message when intended)
-        if: ${{ !contains(github.event.head_commit.message, '[mac-ui-change]') }}
+      - name: macOS UI unchanged by this commit (add [mac-ui-change] to the commit message or PR title when intended)
+        # push: the commit message; pull_request: head_commit doesn't exist there, so the PR title
+        if: ${{ !contains(github.event.head_commit.message, '[mac-ui-change]') && !contains(github.event.pull_request.title, '[mac-ui-change]') }}
         run: |
           if ! git rev-parse -q --verify HEAD~1 >/dev/null; then echo "first commit: nothing to compare"; exit 0; fi
           ./venv/bin/python -m pip install -q -r requirements-dev.txt
