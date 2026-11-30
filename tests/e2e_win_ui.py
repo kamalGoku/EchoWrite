@@ -3,8 +3,8 @@ WebView2), driven through the DevTools protocol like a user would click it.
 
   * every view renders (screenshots of each go to --out), no JS errors, no
     error toasts
-  * Settings -> Voices -> Download fetches the TitaNet voice model for real
-  * Settings -> Dictation switch turns dictation on (needs the ONNX model)
+  * Voices page -> Download fetches the TitaNet voice model for real
+  * Dictation page switch turns dictation on (needs the ONNX model)
   * a recording: open it, Copy transcript (clipboard checked), Show in File
     Explorer, Move to Recycle Bin (file gone)
 
@@ -245,8 +245,16 @@ def main() -> int:
             text = page.inner_text("#view")
             for bad in ("macOS", "Finder", "BlackHole", "⌘", "Apple Silicon only", "this Mac"):
                 check(f"Settings has no Mac-only wording: {bad!r}", bad not in text)
+            # Dictation, Dictionary and Voices have their own pages (moved out of Settings)
+            for view in ("dictation", "dictionary", "voices"):
+                go(view)
+                shot(f"{view}-page")
+                text = page.inner_text("#view")
+                for bad in ("macOS", "Finder", "BlackHole", "⌘", "Apple Silicon only", "this Mac"):
+                    check(f"{view.title()} page has no Mac-only wording: {bad!r}", bad not in text)
 
             # voice model download (the TitaNet bug)
+            go("voices")
             btn = page.query_selector("[data-action='downloadVoiceModel']")
             check("voice model Download button shown", btn is not None)
             if btn:
@@ -257,9 +265,10 @@ def main() -> int:
                 check("voice model downloaded", VOICE_MODEL_PATH.exists(),
                       f"{VOICE_MODEL_PATH.stat().st_size // 1_000_000} MB" if VOICE_MODEL_PATH.exists() else "")
                 page.wait_for_timeout(1500)
-                check("Settings shows the voice model ready", page.evaluate("S.config.voices.modelReady") is True)
+                check("Voices page shows the voice model ready", page.evaluate("S.config.voices.modelReady") is True)
 
             # dictation switch
+            go("dictation")
             page.evaluate("document.querySelector('[data-setting=\"dictation\"]').scrollIntoView()")
             page.click("[data-setting='dictation'] + span")
             t_d = time.time() + 180
@@ -271,7 +280,7 @@ def main() -> int:
                 page.wait_for_timeout(1000)
             check("Dictation switch -> ready", status == "ready",
                   status + " " + page.evaluate("S.config.dictation.error || ''"))
-            shot("settings-dictation-on")
+            shot("dictation-on")
 
             # a recording: detail, copy, reveal, delete
             go("recordings")
