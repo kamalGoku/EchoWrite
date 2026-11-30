@@ -22,7 +22,7 @@ BRANCH = "main"
 # point + bundle config): if any changes, the app must be rebuilt.
 APP_FILES = ("echowrite_menubar.py", "echowrite_window.py", "echowrite_library.py",
              "echowrite_hotkey.py", "echowrite_voices.py",
-             "echowrite_dictation.py", "echowrite_update.py", "setup_app.py", "assets/")
+             "echowrite_dictation.py", "echowrite_update.py", "echowrite_meetings.py", "setup_app.py", "assets/")
 
 
 def _git(project: Path, *args: str, timeout: float = 30) -> subprocess.CompletedProcess:

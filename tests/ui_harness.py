@@ -40,6 +40,9 @@ STEPS = [  # (name, how to get there)
     ("stats-dictation", "nav:stats|tab:dictation"),
     ("stats-meetings", "tab:meetings"),
     ("settings", "nav:settings"),
+    ("dictation-page", "nav:dictation"),
+    ("dictionary-page", "nav:dictionary"),
+    ("voices-page", "nav:voices"),
 ]
 
 TRANSCRIPT = """# 2026-11-01 10:00:00
@@ -76,17 +79,33 @@ def make_copy(app_js: Path | None) -> Path:
     # Dictation stats (counts only, like the real file): ~2 months, seeded, relative
     # to now so the activity grid and the day card have something to show.
     import random
-    r, now, lines = random.Random(7), time.time(), []
-    for day in range(70, -1, -1):
+    lt = time.localtime()
+    midnight = time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, 0, 0, 0, 0, 0, -1))   # not "now": two renders must match
+    r, lines = random.Random(7), []
+    for day in range(70, 0, -1):
         if r.random() < 0.45:
             continue
         for _ in range(r.randint(1, 9)):
-            t = now - day * 86400 - r.randint(0, 10 * 3600)
+            t = midnight - day * 86400 + r.randint(8 * 3600, 22 * 3600)
             w = r.randint(4, 90)
             lines.append(json.dumps({"t": round(t, 1), "words": w, "speech_s": round(w / 2.4, 2), "latency_ms": r.randint(300, 1400),
                                      "app": r.choice(["Slack", "Notes", "Mail", "Safari", "Code"]), "bundle": "", "mode": "ptt",
                                      "enhance": True, "enhanced": r.random() < 0.6, "llm_ms": r.randint(150, 700)}))
     (app / "dictation_stats.jsonl").write_text("\n".join(lines) + "\n")
+    hist = app / "dictation_history"                  # two kept dictations for the History tab
+    hist.mkdir()
+    for i, (pasted, plain, heard, enh) in enumerate([
+            ("Let's meet at 6 pm.", "Let's meet at five P. M. Actually make it six.",
+             "Let's meet at five P. M. actually make it six.", True),
+            ("Thanks, see you tomorrow.", "Thanks, see you tomorrow.", "Thanks, see you tomorrow.", False)]):
+        hid = f"20261101_09{30 + i:02d}00_000"
+        with wave.open(str(hist / f"{hid}.wav"), "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(16000)
+            w.writeframes(b"\0\0" * 16000)
+        (hist / f"{hid}.json").write_text(json.dumps({"id": hid, "t": midnight - 86400 + 9 * 3600 + i * 60, "app": "Slack",
+            "words": len(pasted.split()), "pasted": pasted, "plain": plain, "heard": heard, "enhanced": enh}))
     home = root / "home"
     home.mkdir()
     return app
@@ -203,6 +222,12 @@ def main() -> int:
                     page.click("[data-open]")
                 elif kind == "click":
                     page.click(arg)
+                elif kind == "fill":                    # fill:#selector=text
+                    sel, _, text = arg.partition("=")
+                    page.fill(sel, text)
+                elif kind == "press":                   # press:#selector=Enter
+                    sel, _, key = arg.partition("=")
+                    page.press(sel, key)
                 settle()
             page.screenshot(path=str(out / f"{name}.png"))
             snaps[name] = page.evaluate("""() => ({

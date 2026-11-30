@@ -18,6 +18,7 @@ import os
 import plistlib
 import queue
 import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -74,6 +75,7 @@ def tap_supported() -> bool:
     return (major, minor) >= (14, 2)
 from echowrite_dictation import DictationPill, DictationService, NullPill, dictation_stats
 from echowrite_library import Library
+from echowrite_meetings import apps_using_mic, meeting_app
 from echowrite_voices import (VOICE_MODEL_PATH, VOICE_MODEL_URL, VOICES_FILE,
                             Voices, check_name, name_speaker, read_speakers)
 
@@ -192,12 +194,15 @@ DEFAULT_SETTINGS = {
     "float_live_window": False,
     "system_only": False,
     "auto_stop_minutes": 15,
+    "detect_meetings": True,       # macOS 14.2+: offer to record when Zoom / Teams / FaceTime… open the mic
+    "auto_record_meetings": False, # …or start (and stop after the call) by itself
     "open_window_on_launch": True,
     "voices": True,          # recognize voices on OTHERS (needs the voice model)
     # Local dictation (hold fn) — echowrite_dictate.py subprocess
     "dictation": False,
     "dictation_mic": None,   # None = macOS default input
     "dictation_fillers": True,   # remove um / uh / you know (off = verbatim)
+    "dictation_history_days": 0, # keep each dictation (audio + text) on this Mac for N days; 0 = off
     "dictation_context": True,   # macOS: fit case/spaces/punctuation to the text around the cursor
     # Style per app type (echowrite_dictate.apply_style): formal | casual | very_casual
     "dictation_styles": {"personal": "casual", "work": "casual", "email": "formal", "other": "formal"},
@@ -217,8 +222,97 @@ _OLD_EXTRA_KEYS = {"left_control": ([59], "Left ⌃"), "left_option": ([58], "Le
                    "left_command": ([55], "Left ⌘"), "right_option": ([61], "Right ⌥"),
                    "right_command": ([54], "Right ⌘"), "right_control": ([62], "Right ⌃")}
 MAX_SHORTCUTS = 4
+HISTORY_DIR = HERE / "dictation_history"     # keep in sync with echowrite_dictate.HISTORY_DIR
+TEST_CASES_DIR = HERE / "test_cases"         # History → "Test case": your own eval cases (tools/eval_enhance.py --test-cases)
+
+
+def _history_items(limit: int = 300) -> list[dict]:
+    """Newest first: what the dictation daemon kept (only when history is on)."""
+    if not HISTORY_DIR.is_dir():
+        return []
+    out = []
+    for f in sorted(HISTORY_DIR.glob("*.json"), reverse=True)[:limit]:
+        try:
+            e = json.loads(f.read_text())
+        except (OSError, ValueError):
+            continue
+        wav = f.with_suffix(".wav")
+        e["audioUrl"] = wav.resolve().as_uri() if wav.exists() else None
+        out.append(e)
+    return out
+
+
+def _clear_history() -> None:
+    if HISTORY_DIR.is_dir():
+        for f in HISTORY_DIR.iterdir():
+            if f.suffix in (".json", ".wav", ".part"):
+                f.unlink(missing_ok=True)
+
+
+def _screen_locked() -> bool:
+    """macOS: is the login session's screen locked (CGSessionCopyCurrentDictionary)?"""
+    try:
+        import ctypes
+        import objc
+        cg = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
+        cg.CGSessionCopyCurrentDictionary.restype = ctypes.c_void_p
+        ref = cg.CGSessionCopyCurrentDictionary()
+        if not ref:
+            return False
+        d = objc.objc_object(c_void_p=ref)
+        locked = bool(d.get("CGSSessionScreenIsLocked", False))
+        ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation").CFRelease(ctypes.c_void_p(ref))
+        return locked
+    except Exception:  # noqa: BLE001
+        return False
+
+
+MEETING_POLL_S = 3.0      # how often to look at who holds the microphone
+MEETING_END_S = 15.0      # the call app released the mic this long ago = the call ended
+_APP = None               # the EchoWriteApp, for the notification click handler
+
+
+if not IS_WINDOWS:
+    @rumps.notifications
+    def _on_notification(info) -> None:
+        """A click on "Zoom is using your microphone — click to record"."""
+        try:
+            if _APP is not None and info and info.get("echowrite") == "record-meeting" and _APP.proc is None:
+                _APP.on_start(None)
+        except Exception:  # noqa: BLE001
+            pass
+
+
 _STYLE_CATS = ("personal", "work", "email", "other")
 _STYLE_NAMES = ("formal", "casual", "very_casual")
+
+
+MEDIA_TYPES = ("wav", "mp3", "m4a", "aac", "flac", "ogg", "opus", "wma", "aiff", "aif", "caf",
+               "mp4", "mov", "m4v", "mkv", "webm", "avi", "wmv", "3gp")
+
+
+def choose_media_files() -> list[str]:
+    """The system file picker for audio / video files to import."""
+    if IS_WINDOWS:
+        import webview
+        import echowrite_window_win as ww
+        if ww._window is None:
+            return []
+        pat = ";".join(f"*.{e}" for e in MEDIA_TYPES)
+        got = ww._window.create_file_dialog(webview.OPEN_DIALOG, allow_multiple=True,
+                                            file_types=(f"Audio and video ({pat})", "All files (*.*)"))
+        return [str(x) for x in (got or [])]
+    from AppKit import NSApp, NSOpenPanel
+    panel = NSOpenPanel.openPanel()
+    panel.setAllowsMultipleSelection_(True)
+    panel.setCanChooseDirectories_(False)
+    panel.setAllowedFileTypes_(list(MEDIA_TYPES))
+    panel.setMessage_("Choose audio or video files to transcribe")
+    panel.setPrompt_("Import")
+    NSApp.activateIgnoringOtherApps_(True)
+    if panel.runModal() != 1:                         # NSModalResponseOK
+        return []
+    return [str(u.path()) for u in panel.URLs()]
 
 
 def _styles_spec(styles) -> str:
@@ -682,6 +776,7 @@ class EchoWriteApp(rumps.App):
         self.background: list[dict] = []
         self.levels = [0.0, 0.0]
         self.job: dict | None = None   # background --transcribe-only / model download
+        self._imports: list[str] = []  # files waiting for an import job (one job at a time)
 
         self.settings = load_settings()
         cfg = read_config()
@@ -779,6 +874,67 @@ class EchoWriteApp(rumps.App):
 
         self._launch_timer = rumps.Timer(self._on_launch, 0.2)
         self._launch_timer.start()
+        # Call detection: which apps hold the microphone (Core Audio process
+        # objects, macOS 14.2+). Identity only, no audio. A 3 s timer of its own.
+        self._meeting = None              # name of the calling app holding the mic
+        self._meeting_gone_at = 0.0       # when it released the mic (debounce)
+        self._meeting_auto = False        # this recording was started by detection
+        self._meeting_prompted = None     # app we already offered to record for this call
+        global _APP
+        _APP = self
+        if not IS_WINDOWS:
+            self._meeting_timer = rumps.Timer(self._meeting_tick, MEETING_POLL_S)
+            self._meeting_timer.start()
+
+    def _meeting_tick(self, _timer) -> None:
+        self._notice_return()
+        if not self.settings.get("detect_meetings", True):
+            self._meeting = None
+            return
+        own = {p.pid for p in (self.proc, getattr(self.dictation, "proc", None)) if p is not None}   # our recorder / dictation
+        name = meeting_app(apps_using_mic(), own)
+        now = time.monotonic()
+        if name:
+            self._meeting_gone_at = 0.0
+            if self._meeting != name:
+                self._meeting = name
+                if self.proc is None and self.phase == "idle" and self._meeting_prompted != name:
+                    self._meeting_prompted = name
+                    if self.settings.get("auto_record_meetings"):
+                        self.on_start(None)
+                        self._meeting_auto = self.proc is not None
+                        self._notify(f"Recording your {name} call", "It stops by itself when the call ends.", kind="ok")
+                    else:
+                        try:
+                            rumps.notification("EchoWrite", f"{name} is using your microphone",
+                                               "Click to record this call.", data={"echowrite": "record-meeting"})
+                        except Exception:  # noqa: BLE001
+                            pass
+                        self._push("toast", {"text": f"{name} is using your microphone — Record from the menu bar or press ⌃⌥⌘R to record this call",
+                                             "kind": "ok"})
+            return
+        if self._meeting is None:
+            return
+        if not self._meeting_gone_at:
+            self._meeting_gone_at = now
+        elif now - self._meeting_gone_at >= MEETING_END_S:        # the call app let go of the mic
+            ended, self._meeting, self._meeting_prompted = self._meeting, None, None
+            if self._meeting_auto and self.proc is not None and self.phase in ("starting", "recording"):
+                self.on_stop(None)
+                self._notify(f"{ended} call ended", "Recording stopped and transcribing.", kind="ok")
+            self._meeting_auto = False
+
+    def _notice_return(self) -> None:
+        """Every 3 s (the call-detection timer): did the Mac just wake (the
+        wall clock jumped) or the screen unlock? Then warm dictation up before
+        the first key press — after hours or hibernation it took seconds."""
+        now = time.time()
+        last, self._last_tick_wall = getattr(self, "_last_tick_wall", now), now
+        locked = _screen_locked()
+        was = getattr(self, "_was_locked", locked)
+        self._was_locked = locked
+        if (now - last > 60 or (was and not locked)) and self.dictation.running:
+            self.dictation.send("w")
 
     def _on_launch(self, timer) -> None:
         timer.stop()
@@ -828,6 +984,8 @@ class EchoWriteApp(rumps.App):
         spec = self._shortcut_spec()
         if spec != "63":
             args += ["--shortcut", spec]
+        if float(s.get("dictation_history_days") or 0) > 0:
+            args += ["--history-days", str(float(s["dictation_history_days"]))]
         styles = _styles_spec(s.get("dictation_styles"))
         if styles != _styles_spec(DEFAULT_SETTINGS["dictation_styles"]):
             args += ["--styles", styles]
@@ -1106,10 +1264,16 @@ class EchoWriteApp(rumps.App):
         elif key in ("live", "float_live_window", "system_only",
                      "open_window_on_launch", "voices", "dictation", "dictation_sounds",
                      "dictation_mute_audio", "dictation_press_enter", "dictation_stats",
-                     "dictation_enhance", "dictation_fillers", "dictation_context"):
+                     "dictation_enhance", "dictation_fillers", "dictation_context",
+                     "detect_meetings", "auto_record_meetings"):
             s[key] = bool(value)
         elif key == "dictation_mic":
             s[key] = str(value) if value else None
+        elif key == "dictation_history_days":
+            days = float(value or 0)
+            if days not in (0, 1, 7, 30):
+                raise ValueError("history: 0, 1, 7 or 30 days")
+            s[key] = days
         elif key == "dictation_styles":
             if not isinstance(value, dict):
                 raise ValueError("styles must be an object")
@@ -1132,6 +1296,11 @@ class EchoWriteApp(rumps.App):
             self._sync_dictation()
         elif key == "dictation_styles" and self.dictation.send("y " + _styles_spec(s[key])):
             self.dictation.args = self._dictation_args()       # applied live: the models stay loaded
+        elif key == "dictation_history_days":
+            if not s[key]:
+                _clear_history()                               # off = nothing kept, including what was kept
+            if self.dictation.send(f"h {s[key]}"):
+                self.dictation.args = self._dictation_args()
         self._push("config", self._config())
 
     def _set_login_item(self, enabled: bool) -> None:
@@ -1666,11 +1835,17 @@ class EchoWriteApp(rumps.App):
             return
         if job["kind"] == "transcribe":
             self.rebuild_history_menu()
-            if rc == 0:
+            if job.get("what") == "import":
+                if rc == 0:
+                    self._notify("Imported and transcribed", getattr(self, "jobs_label", ""), kind="ok")
+                else:
+                    self._notify("Import failed", f"{getattr(self, 'jobs_label', '')} — see {LOG_PATH}")
+            elif rc == 0:
                 self._notify("Transcript ready", self._new_voices_hint(job["id"]),
                              kind="ok")
             else:
                 self._notify("Transcription failed", f"See {LOG_PATH}")
+            self.library.scan()
             self._push("library", {})
         else:
             label = {"voice": "Voice model", "enhance": "Enhance model"}.get(job["what"], "Model")
@@ -1686,6 +1861,7 @@ class EchoWriteApp(rumps.App):
         if job.get("what") != "enhance" and self.settings.get("dictation_enhance") \
                 and not model_cached(ENHANCE_MODEL):
             self._download_enhance_model()
+        self._next_import()
         self._push_rec()
 
     # ---------- updates ----------
@@ -1822,6 +1998,24 @@ class EchoWriteApp(rumps.App):
         if not self.settings["voices"]:
             args.append("--no-voices")
         self._start_job("transcribe", args, rec_id=rec_id)
+
+    def _next_import(self) -> None:
+        """Start the next queued import (record_meeting.py --import) when no
+        other background job runs; called again when each job ends."""
+        if self.job is not None or not self._imports:
+            return
+        engine, model = self.settings["engine"], self.settings["model"]
+        entry = _model_entry(engine, model)
+        if entry and not model_cached(entry["repo"]):
+            self._imports.clear()
+            self._notify("Import paused", f"{entry['label']} isn't downloaded yet — download it in Settings")
+            return
+        path = self._imports.pop(0)
+        self._start_job("transcribe", [str(PYTHON), str(RECORD_SCRIPT), "--import", path,
+                                       "--engine", engine, "--model", model, "--no-voices"], what="import")
+        self.jobs_label = Path(path).name
+        self._notify("Importing", Path(path).name + (f" (+{len(self._imports)} more)" if self._imports else ""))
+        self._push_rec()
 
     def _download_model(self) -> None:
         entry = _model_entry(self.settings["engine"], self.settings["model"])
@@ -2081,6 +2275,12 @@ class EchoWriteApp(rumps.App):
             return None
         if cmd == "transcribe":
             return self._transcribe(args["id"])
+        if cmd == "importFiles":
+            paths = choose_media_files()
+            if paths:
+                self._imports += paths
+                self._next_import()
+            return len(paths)
         if cmd == "downloadModel":
             return self._download_model()
         if cmd == "downloadVoiceModel":
@@ -2140,6 +2340,39 @@ class EchoWriteApp(rumps.App):
             return None
         if cmd == "openFolder":
             return self.on_open_folder(None)
+        if cmd == "dictationHistory":
+            return {"days": float(self.settings.get("dictation_history_days") or 0), "items": _history_items()}
+        if cmd == "deleteHistory":
+            if args.get("all"):
+                _clear_history()
+            else:
+                hid = re.sub(r"[^0-9_]", "", str(args.get("id", "")))
+                for ext in (".json", ".wav"):
+                    (HISTORY_DIR / f"{hid}{ext}").unlink(missing_ok=True)
+            return None
+        if cmd == "saveTestCase":
+            hid = re.sub(r"[^0-9_]", "", str(args.get("id", "")))
+            src = HISTORY_DIR / f"{hid}.json"
+            if not src.exists():
+                raise ValueError("That dictation is no longer in the history")
+            e = json.loads(src.read_text())
+            e["expect"] = " ".join(str(args.get("expect", "")).split()) or e.get("pasted", "")
+            TEST_CASES_DIR.mkdir(exist_ok=True)
+            (TEST_CASES_DIR / f"{hid}.json").write_text(json.dumps(e, ensure_ascii=False, indent=1))
+            wav = HISTORY_DIR / f"{hid}.wav"
+            if wav.exists():
+                shutil.copy2(wav, TEST_CASES_DIR / f"{hid}.wav")
+            return len(list(TEST_CASES_DIR.glob("*.json")))
+        if cmd == "copyText":
+            text = str(args.get("text", ""))
+            if IS_WINDOWS:
+                winplat.copy_text(text)
+            else:
+                from AppKit import NSPasteboard, NSPasteboardTypeString
+                pb = NSPasteboard.generalPasteboard()
+                pb.clearContents()
+                pb.setString_forType_(text, NSPasteboardTypeString)
+            return None
         if cmd == "saveDictionary":
             d = {"_help": _DICTIONARY_TEMPLATE["_help"]}
             d["words"] = []

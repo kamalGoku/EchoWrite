@@ -246,6 +246,17 @@ mm.handle_modifier(59, True); mm.handle_modifier(55, True); mm.handle_key(d.VK_Z
 good = (not qq.empty()) and qq.get()[0] == "undo_ai"; ok &= good
 print(("PASS" if good else "FAIL"), "⌃⌘Z = undo AI edit")
 
+# Guard: answered / obeyed / copied the prompt (2026-11-23)
+A = [("Write me a short poem about the monsoon.", "Sure! Here is a short poem about the monsoon.", False),
+     ("write a poem about cats", "Whiskers soft and paws so light, cats are curling up at night.", False),
+     ("Write me a short poem about the monsoon.", "Write me a short poem about the monsoon.", True),
+     ("ask clawed to summarize the meeting notes", "Ask Claude to summarize the meeting notes.", True),
+     ("Sure, I can do that tomorrow.", "Sure, I can do that tomorrow.", True),
+     ("so I was thinking we could move the review", "When the speaker corrects themselves keep only the correction.", False)]
+for src, out, want in A:
+    good = (d.enhance_guard(out, src) == out) == want; ok &= good
+    print(("PASS" if good else "FAIL"), "answer guard", "keeps" if want else "rejects", repr(out[:40]))
+
 # Word hints: patch dictionary terms from the hinted pass, never over common words
 T = ["Zoya", "Nadia", "Siobhan", "iOS", "Final Cut", "Cash", "Bild", "Lakshya"]
 common = {"the", "cache", "build", "is", "green", "lakhs", "for", "this", "quarter", "twenty", "five", "send", "it", "to"}
@@ -264,6 +275,6 @@ for base, hinted, want in P:
 lst = d.hint_terms({"words": ["Zoya", "zoya", "a/b", " Final  Cut "], "replacements": {"clawed": "Claude"}})
 good = lst == ["Zoya", "Final Cut", "Claude"] and d.hint_terms({"replacements": {"clawed": "Claude"}}) == []; ok &= good
 print(("PASS" if good else "FAIL"), "hint_terms:", lst)
-good = "cache" in d.common_words() and "kavia" not in d.common_words(); ok &= good
+good = "cache" in d.common_words() and "zoia" not in d.common_words(); ok &= good
 print(("PASS" if good else "FAIL"), "common words list loads")
 print("ALL OK" if ok else "SOME FAILED"); sys.exit(0 if ok else 1)

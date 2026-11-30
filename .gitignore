@@ -48,3 +48,5 @@ assets/echowrite.ico
 assets/echowrite_win.ico
 # Windows: the running app's PID (install.ps1 closes it before updating)
 .echowrite_app.pid
+dictation_history/
+test_cases/

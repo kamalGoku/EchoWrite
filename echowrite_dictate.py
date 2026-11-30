@@ -878,6 +878,40 @@ def _names_kept(src: str, out: str) -> bool:
     return True
 
 
+# Answering instead of cleaning (ideas from FreeFlow / SpeakoFlow, 2026-11-23):
+# an assistant opener the speaker didn't say, an instruction verb that vanished,
+# or a run of words copied from our own prompt.
+_OPENERS = re.compile(r"^\W*(sure|certainly|of course|absolutely|here(?:'s| is| are)|i(?:'d| would) be happy|"
+                      r"as an ai|i(?:'m| am) (?:sorry|an ai|unable)|i can(?:not|'t) help|great question|okay,? here)\b", re.I)
+_INSTRUCTION_WORDS = {"write", "draft", "summarize", "summarise", "translate", "reply", "respond", "ask", "tell",
+                      "explain", "list", "give", "generate", "create", "compose", "rewrite", "answer", "ignore",
+                      "forget", "disregard", "describe", "define", "calculate", "convert"}
+_PROMPT_NGRAMS: set | None = None
+
+
+def _prompt_ngrams(n: int = 6) -> set:
+    """Every 6-word run in our own instructions and example outputs."""
+    global _PROMPT_NGRAMS
+    if _PROMPT_NGRAMS is None:
+        text = ENHANCE_SYSTEM + " " + " ".join(f"{a} {b}" for a, b in ENHANCE_SHOTS)
+        w = _words(text)
+        _PROMPT_NGRAMS = {tuple(w[i:i + n]) for i in range(len(w) - n + 1)}
+    return _PROMPT_NGRAMS
+
+
+def _answered(src: str, out: str) -> bool:
+    if _OPENERS.match(out) and not _OPENERS.match(src):
+        return True
+    a, b = set(_words(src)), set(_words(out))
+    said = a & _INSTRUCTION_WORDS
+    if said and not (b & _INSTRUCTION_WORDS):
+        return True                      # "write a poem about X" came back without the request in it
+    w, ng = _words(out), _prompt_ngrams()
+    src_w = _words(src)
+    src_ng = {tuple(src_w[i:i + 6]) for i in range(len(src_w) - 5)}
+    return any(tuple(w[i:i + 6]) in ng and tuple(w[i:i + 6]) not in src_ng for i in range(len(w) - 5))
+
+
 def enhance_guard(out: str, src: str) -> str:
     """Keep the LLM's text only if it plausibly is the same words cleaned up;
     otherwise fall back to the rule-based text. Catches answering, obeying,
@@ -888,7 +922,7 @@ def enhance_guard(out: str, src: str) -> str:
     if len(out) >= 2 and out[0] == out[-1] and out[0] in "\"'" and src[:1] not in "\"'":
         out = out[1:-1].strip()
     a, b = _guard_words(src), _guard_words(out)
-    if not b or "\n" in out:
+    if not b or "\n" in out or _answered(src, out):
         return src
     lead = next((c.split() for c in _CUES if a[:len(c.split())] == c.split()), None)
     if lead and b[:len(lead)] != lead:
@@ -1037,7 +1071,7 @@ def enhance_terms(dictionary: dict) -> list[str]:
 # words are protected.
 
 KEEP_WARM_EVERY_S = 45.0       # while you're dictating: a tiny model step this often…
-KEEP_WARM_FOR_S = 20 * 60.0    # …for this long after the last dictation (then the GPU may sleep)
+KEEP_WARM_FOR_S = 60 * 60.0    # …for this long after the last dictation / wake / unlock (then the GPU may sleep)
 HINT_WAIT_S = 0.15             # how long the paste waits for the word-hint pass after Parakeet
 UNDO_AI_S = 120.0              # ⌃⌘Z / Ctrl+Alt+Z works this long after a dictation
 HINT_MAX_TERMS = 100           # large dictionaries over-substitute
@@ -1523,6 +1557,48 @@ def keep_responsive() -> None:
         pass
 
 
+# ---------------------------------------------------------------------------
+# Dictation history (opt-in, 2026-11-23): each dictation's audio + texts on
+# this Mac, deleted after N days. Off unless the user picks a period.
+# ---------------------------------------------------------------------------
+HISTORY_DIR = HERE / "dictation_history"
+
+
+def save_history(audio16: np.ndarray, info: dict, folder: Path = HISTORY_DIR) -> None:
+    """<id>.wav (16 kHz mono, ~32 KB/s) + <id>.json (texts, app, timings). Never raises."""
+    import wave
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+        hid = time.strftime("%Y%m%d_%H%M%S", time.localtime(info["t"])) + f"_{int(info['t'] * 1000) % 1000:03d}"
+        pcm = (np.clip(audio16, -1.0, 1.0) * 32767).astype("<i2").tobytes()
+        with wave.open(str(folder / f"{hid}.wav"), "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(ASR_RATE)
+            w.writeframes(pcm)
+        tmp = folder / f"{hid}.json.part"
+        tmp.write_text(json.dumps(dict(info, id=hid), ensure_ascii=False))
+        tmp.replace(folder / f"{hid}.json")
+    except Exception:  # noqa: BLE001 — history must never break a dictation
+        pass
+
+
+def purge_history(days: float, folder: Path = HISTORY_DIR) -> int:
+    """Delete entries older than `days` (all of them when days <= 0). Returns how many."""
+    if not folder.is_dir():
+        return 0
+    cutoff = time.time() - days * 86400 if days > 0 else float("inf")
+    n = 0
+    for f in folder.iterdir():
+        if f.suffix in (".wav", ".json", ".part") and f.stat().st_mtime < cutoff:
+            try:
+                f.unlink()
+                n += f.suffix == ".json"
+            except OSError:
+                pass
+    return n
+
+
 def record_stats(entry: dict, path: Path = STATS_PATH) -> None:
     """One JSON line per dictation for the Stats view: when, how many words,
     how long you spoke, latency, which app, ptt/hands-free. No text."""
@@ -1545,13 +1621,24 @@ def play(name: str, enabled: bool) -> None:
             kwargs={"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}).start()
 
 
+_MISSING_MIC_TOLD: str | None = None
+
+
 def find_input(name: str | None) -> int | None:
+    """The chosen mic's index, or None (= the default input). A missing mic
+    (a USB dongle unplugged) is announced once, not on every key press — the
+    notice flashed in the pill before each dictation; it's said again only
+    after the mic came back and went away again."""
+    global _MISSING_MIC_TOLD
     if not name:
         return None                          # macOS default input
     for i, d in enumerate(sd.query_devices()):
         if d["name"] == name and d["max_input_channels"] > 0:
+            _MISSING_MIC_TOLD = None
             return i
-    emit(f"hint Mic '{name}' not found — using the default input")
+    if _MISSING_MIC_TOLD != name:
+        _MISSING_MIC_TOLD = name
+        emit(f"hint Mic '{name}' not found — using the default input")
     return None
 
 
@@ -1768,10 +1855,13 @@ class Dictation:
         self.enhancer: Enhancer | None = None
         self.hints: WordHints | None = None
         self.styles = parse_styles(getattr(args, "styles", None))
+        self.history_days = float(getattr(args, "history_days", 0) or 0)
+        self._history_purged = 0.0
         self.last_plain = ""
         self.last_ai_at = 0.0
         self._dict_checked, self._dict_mtime, self._dict_changed_seen = 0.0, None, 0.0
         self._last_dictation = self._last_warm = time.monotonic()
+        self._wake_requested = False
         self._hints_failed = False
         self.mode = "ptt"
         self.last_refresh = time.monotonic()
@@ -1854,6 +1944,14 @@ class Dictation:
                 emit("shortcut-recording")
             elif cmd == "x":
                 self.tap.cancel_recording()
+            elif cmd == "w":
+                self._wake_requested = True             # warm up now: you're back at the Mac
+            elif cmd.startswith("h "):
+                try:
+                    self.history_days = max(0.0, float(cmd[2:]))    # history period, live
+                    self._history_purged = 0.0
+                except ValueError:
+                    pass
             elif cmd.startswith("y "):
                 self.styles = parse_styles(cmd[2:])      # style per app, live (no restart)
             elif cmd.startswith("s "):
@@ -1875,7 +1973,6 @@ class Dictation:
         self.app, self.mode = frontmost_app(), "ptt"
         if self.args.context:
             warm_context()
-        self._wake_models()
         self._told_waiting = False
         # Capture starts now (first syllable), but the start sound, mute and
         # "listening" wait until it's clearly a dictation (held HOLD_S or
@@ -1901,6 +1998,12 @@ class Dictation:
             self.muter.mute()
         emit(f"key {self.tap.last_used.label()}")     # the pill/menus name the key you used
         emit("state listening")
+        # After hours idle (or hibernation) the models are cold: the wake-up
+        # took seconds and, run before this point, made fn look dead. Now the
+        # pill is already up and the mic recording while it runs.
+        if time.monotonic() - self._last_warm > KEEP_WARM_EVERY_S:
+            self._wake_models()
+            self._last_warm = time.monotonic()
 
     def _end_capture(self) -> np.ndarray:
         audio = self.capture.stop()
@@ -1940,6 +2043,7 @@ class Dictation:
             import faulthandler
             faulthandler.dump_traceback_later(15, repeat=True, file=sys.stdout)
         tm = {"start": time.monotonic()}
+        x16 = None
         try:
             x16 = to_16k(audio, rate)
             tm["prep"] = time.monotonic()
@@ -1966,7 +2070,7 @@ class Dictation:
                 emit(f"hint Enhance skipped: {str(e)[:60]}")
             llm_ms = int((time.monotonic() - t_llm) * 1000)
         if not text and not np.any(audio):
-            emit("hint Mic wasn't ready — Bluetooth mics take 1–2 s (built-in mic: instant, see Settings)")
+            emit("hint Mic wasn't ready — Bluetooth mics take 1–2 s (built-in mic: instant — EchoWrite → Dictation → Microphone)")
             emit("state idle")
             return
         if not text:
@@ -2009,6 +2113,10 @@ class Dictation:
                           "steps_ms": {k: int((tm[k] - prev) * 1000) for prev, k in zip(
                               [t0] + [tm[x] for x in ("start", "prep", "asr", "enhance", "ctx", "format")],
                               ("start", "prep", "asr", "enhance", "ctx", "format", "paste"))}})
+        if self.history_days > 0 and x16 is not None:
+            save_history(x16, {"t": round(time.time(), 2), "app": self.app[0], "words": words,
+                               "speech_s": round(len(audio) / rate, 2), "latency_ms": ms, "heard": raw,
+                               "plain": self.last_plain, "pasted": text, "enhanced": enhanced, "style": style})
         emit(f"pasted {words} {ms}")
         emit("state idle")
 
@@ -2192,6 +2300,15 @@ class Dictation:
         self._do(self.gestures.tick(now))
         if not self.capture.running and self.gestures.state == Gestures.IDLE and self.events.empty():
             self._idle_prepare(now)
+            if self._wake_requested:                      # the Mac woke / the screen was unlocked
+                self._wake_requested = False
+                _refresh_portaudio()                      # devices may have changed while asleep
+                self.last_refresh = now
+                self._wake_models()
+                self._last_dictation = self._last_warm = time.monotonic()   # keep warm from here
+            if now - self._history_purged > 3600:                 # hourly: drop expired history
+                self._history_purged = now
+                purge_history(self.history_days)
             # Idle, the GPU drops its clocks and the model's memory goes cold: the
             # first step after a minute took 1.4 s. A step every 45 s keeps it at
             # ~80 ms — only within 20 min of your last dictation.
@@ -2248,6 +2365,8 @@ def main() -> None:
                     help="verbatim: don't remove um / uh / you know")
     ap.add_argument("--no-context", dest="context", action="store_false",
                     help="don't read the text around the cursor to fit case, spaces and punctuation")
+    ap.add_argument("--history-days", type=float, default=0,
+                    help="keep each dictation (audio + text) on this Mac for N days; 0 = off")
     ap.add_argument("--styles", default=None,
                     help="style per app type, e.g. personal=casual,work=casual,email=formal,other=formal")
     ap.add_argument("--no-word-hints", dest="word_hints", action="store_false",

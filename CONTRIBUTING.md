@@ -80,6 +80,7 @@ echowrite_hotkey.py    global hotkeys (Carbon RegisterEventHotKey)
 echowrite_dictate.py   dictation daemon: key gestures, mic, ASR, cleanup, Enhance, paste
 echowrite_dictation.py app side of dictation: daemon service, recording pill, stats
 echowrite_update.py    Check for Updates (git fetch / pull)
+echowrite_meetings.py  call detection: which apps hold the mic (Core Audio process objects, identity only)
 echowrite_win.py       Windows helpers: keyboard hook, clipboard + SendInput, Recycle Bin, sounds
 ui/                    index.html + styles.css + app.js — no framework, no network
 ```
@@ -175,10 +176,19 @@ EOF on stdin also stops and saves. Don't add a second stop/pause mechanism
   replaces common English words (`data/words_en.txt.gz`).
 - **Privacy**: the daemon never prints or stores transcript text (counts only),
   keeps only the last dictation in memory, and opens the mic only while
-  dictating. Text around the cursor is read at paste time only, never stored,
-  never from password fields.
+  dictating. The one opt-in exception is **dictation history**
+  (`dictation_history_days` 1/7/30; `save_history()` / `purge_history()`;
+  git-ignored `dictation_history/`; Off deletes everything). Text around the
+  cursor is read at paste time only, never stored, never from password fields.
+- **Test cases**: Stats → History → *Test case* saves heard text + what it
+  should have pasted to git-ignored `test_cases/`;
+  `tools/eval_enhance.py --test-cases` scores them. Run it before changing Enhance.
+- **Cold starts**: models are warmed at key press (after the pill shows) and
+  again when the Mac wakes or the screen unlocks (stdin `w`); they stay warm
+  for `KEEP_WARM_FOR_S` (60 min).
 - Stdout lines: `  dictation ready|state …|@level …|hint …|pasted <words> <ms>|meeting|error …`.
-  Stdin: `r` record shortcut, `x` cancel, `s <codes>` apply shortcut, `q` quit.
+  Stdin: `r` record shortcut, `x` cancel, `s <codes>` apply shortcut, `w` warm up (wake/unlock),
+  `h <days>` history period, `y <spec>` styles per app, `q` quit.
 
 ## Recorder rules (load-bearing — please keep)
 

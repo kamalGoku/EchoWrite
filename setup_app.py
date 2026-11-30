@@ -64,7 +64,7 @@ OPTIONS = {
     # itself, which packages keeps unbundled and importable cleanly.
     "packages": ["rumps", "sounddevice", "_sounddevice_data", "WebKit"],
     "includes": ["cffi", "echowrite_window", "echowrite_library", "echowrite_hotkey",
-                 "echowrite_voices", "echowrite_dictation", "echowrite_update"],
+                 "echowrite_voices", "echowrite_dictation", "echowrite_update", "echowrite_meetings"],
     # Keep the bundle small: don't bundle the heavy recording deps.
     "excludes": [
         "parakeet_mlx", "mlx", "numba", "llvmlite",

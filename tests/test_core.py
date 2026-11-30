@@ -115,5 +115,39 @@ if os.environ.get("ECHOWRITE_E2E") == "1":
     check("transcribe-only end to end (whisper tiny)", r.returncode == 0 and head == ["# 2026-11-13 10:15:00"],
           f"rc={r.returncode} head={head} {r.stderr[-400:] if r.returncode else ''}")
 
+# --- call detection: which app holds the mic -----------------------------------
+import echowrite_meetings as _mt
+check("call app detection", _mt.meeting_app([(10, "org.python.python"), (11, "us.zoom.xos")]) == "Zoom"
+      and _mt.meeting_app([(12, "com.google.Chrome.helper")]) == "Google Chrome"
+      and _mt.meeting_app([(11, "us.zoom.xos")], {11}) is None
+      and _mt.meeting_app([(13, "com.google.Chromecast")]) is None
+      and _mt.meeting_app([]) is None)
+check("mic users query never raises", isinstance(_mt.apps_using_mic(), list))
+
+# --- import any audio/video file (PyAV, no ffmpeg) ---------------------------
+try:
+    import av as _av, numpy as _np, tempfile as _tf, wave as _wave
+    from pathlib import Path as _P
+    _d = _P(_tf.mkdtemp())
+    _src = _d / "Weekly sync: notes?.m4a"
+    with _av.open(str(_src), "w") as _c:                      # a 2 s 440 Hz tone as AAC
+        _s = _c.add_stream("aac", rate=44100)
+        _s.layout = "mono"
+        _t = (_np.sin(2 * _np.pi * 440 * _np.arange(88200) / 44100) * 0.3).astype(_np.float32)
+        _fr = _av.AudioFrame.from_ndarray(_t.reshape(1, -1), format="flt", layout="mono")
+        _fr.rate = 44100
+        for _pk in _s.encode(_fr):
+            _c.mux(_pk)
+        for _pk in _s.encode(None):
+            _c.mux(_pk)
+    _out = rm.import_media(_src, _d / "rec")
+    with _wave.open(str(_out)) as _w:
+        _ok = (_w.getnchannels(), _w.getframerate()) == (1, rm.SAMPLE_RATE) and 1.8 <= _w.getnframes() / rm.SAMPLE_RATE <= 2.3
+    _again = rm.import_media(_src, _d / "rec")
+    check("import audio file -> 48 kHz mono WAV, safe unique name", _ok and _out.name == "Weekly sync_ notes.wav"
+          and _again.name == "Weekly sync_ notes (2).wav", f"{_out.name} {_again.name}")
+except Exception as _e:  # noqa: BLE001
+    check("import audio file -> 48 kHz mono WAV, safe unique name", False, repr(_e))
+
 print("ALL OK" if ok else "SOME FAILED")
 sys.exit(0 if ok else 1)

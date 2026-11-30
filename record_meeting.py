@@ -30,6 +30,7 @@ import os
 import platform
 import queue
 import re
+import wave
 import sys
 import tempfile
 import threading
@@ -1866,6 +1867,54 @@ def migrate_from_meetcap(project: Path) -> list[str]:
     return moved
 
 
+def import_media(src: Path, dest_dir: Path = RECORDINGS_DIR) -> Path:
+    """Decode any audio/video file (PyAV, which faster-whisper already
+    depends on — no ffmpeg needed) to a 48 kHz mono 16-bit WAV in recordings/,
+    named after the file (its title in the library). The WAV's mtime is the
+    source's, so the transcript's start time is when the file was made."""
+    import av
+    if not src.is_file():
+        sys.exit(f"not found: {src}")
+    stem = re.sub(r"[^\w .()-]+", "_", src.stem).strip(" ._") or "Imported"
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    out, n = dest_dir / f"{stem}.wav", 2
+    while out.exists() or _sidecar(out, ".transcript.txt").exists():
+        out, n = dest_dir / f"{stem} ({n}).wav", n + 1
+    print(f"importing {src.name}...")
+    try:
+        container = av.open(str(src))
+    except Exception as e:  # noqa: BLE001
+        sys.exit(f"can't read {src.name}: {e}")
+    with container:
+        streams = [x for x in container.streams if x.type == "audio"]
+        if not streams:
+            sys.exit(f"{src.name} has no audio track")
+        resampler = av.AudioResampler(format="s16", layout="mono", rate=SAMPLE_RATE)
+        part = out.with_name(out.name + ".part")
+        frames = 0
+        with wave.open(str(part), "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(SAMPLE_RATE)
+            for frame in container.decode(streams[0]):
+                for f in resampler.resample(frame):
+                    a = f.to_ndarray()
+                    frames += a.shape[-1]
+                    w.writeframes(a.tobytes())
+            for f in resampler.resample(None):
+                a = f.to_ndarray()
+                frames += a.shape[-1]
+                w.writeframes(a.tobytes())
+    if frames < SAMPLE_RATE // 2:
+        part.unlink(missing_ok=True)
+        sys.exit(f"{src.name}: no audio to transcribe")
+    part.replace(out)
+    st = src.stat()
+    os.utime(out, (st.st_atime, st.st_mtime))
+    print(f"imported {out}  ({frames / SAMPLE_RATE:.0f} s)")   # not "saved …": that line is the recorder's protocol
+    return out
+
+
 def main():
     migrate_from_meetcap(HERE)
     ap = argparse.ArgumentParser()
@@ -1881,6 +1930,9 @@ def main():
                          "subprocess directly.")
     ap.add_argument("--transcribe-only", metavar="WAV",
                     help="skip recording, just transcribe an existing WAV")
+    ap.add_argument("--import", dest="import_file", metavar="FILE",
+                    help="import any audio/video file (mp3, m4a, mp4, mov, webm, …): saved as a WAV in "
+                         "recordings/ under its own name, then transcribed")
     ap.add_argument("--live", action="store_true",
                     help="stream a rough live transcript to the console while recording. "
                          f"With --engine whisper, uses whisper {LIVE_MODEL}. "
@@ -1930,6 +1982,9 @@ def main():
     # Resolve engine-appropriate default for --model
     if args.model is None:
         args.model = PARAKEET_MODEL if args.engine == "parakeet" else "large-v3-turbo"
+
+    if args.import_file:                      # decode first: a bad file fails before the model loads
+        args.transcribe_only = str(import_media(Path(args.import_file)))
 
     # Validate the input file before paying the model-load cost (~seconds).
     wav_path = None

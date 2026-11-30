@@ -236,6 +236,9 @@ const VIEWS = [
   { id: "recordings", label: "Recordings", icon: I.list },
   { id: "live", label: "Record", icon: I.live },
   { id: "stats", label: "Stats", icon: I.stats },
+  { id: "dictation", label: "Dictation", icon: I.mic },
+  { id: "dictionary", label: "Dictionary", icon: I.doc },
+  { id: "voices", label: "Voices", icon: I.people },
   { id: "settings", label: "Settings", icon: I.gear },
 ];
 
@@ -325,8 +328,10 @@ function go(view, opts = {}) {
   if (view === "detail") return viewDetail(opts.id, opts.find);
   if (view === "live") return viewLive();
   if (view === "stats") return viewStats();
-  if (view === "settings") return viewSettings();
+  if (SETTINGS_PAGES.includes(view)) return viewSettings(view);
 }
+const SETTINGS_PAGES = ["settings", "dictation", "dictionary", "voices"];
+const rerenderSettings = () => { const y = $("#view").scrollTop; viewSettings(S.view); $("#view").scrollTop = y; };
 
 // ---------- recordings list ----------
 
@@ -394,9 +399,16 @@ async function viewRecordings() {
         <input id="q" placeholder="Search titles and transcripts…" value="${esc(S.query)}" autocomplete="off" spellcheck="false">
         <span class="kbd">${W("⌘F", "Ctrl+F")}</span>
       </div>
+      <button class="btn" id="import-btn" title="Transcribe an audio or video file (mp3, m4a, mp4, mov, webm…)">Import</button>
       <button class="btn" id="select-btn" data-sel="toggle" title="Select recordings to delete (${W("⌘", "Ctrl")}-click a row)">Select</button>
     </div>
     <div id="list"></div>`;
+  $("#import-btn", v)?.addEventListener("click", async () => {
+    try {
+      const n = await call("importFiles");
+      if (n) toast(n === 1 ? "Importing 1 file — it appears here when it's ready" : `Importing ${n} files, one after another`);
+    } catch (e) { toast(String(e.message || e), "err"); }
+  });
   const q = $("#q");
   q.addEventListener("input", debounce(async () => {
     S.query = q.value;
@@ -1047,7 +1059,8 @@ const liveLineHtml = (l) => `<div class="live-line ${l.speaker === "ME" ? "me" :
 
 const statsTabs = () => `<div class="segmented" id="statsTab" style="margin:0 0 16px">
   <button data-tab="dictation" class="${S.statsTab === "dictation" ? "on" : ""}">Dictation</button>
-  <button data-tab="meetings" class="${S.statsTab === "meetings" ? "on" : ""}">Meetings</button></div>`;
+  <button data-tab="meetings" class="${S.statsTab === "meetings" ? "on" : ""}">Meetings</button>
+  <button data-tab="history" class="${S.statsTab === "history" ? "on" : ""}">History</button></div>`;
 function wireStatsTabs(v) {
   $$("#statsTab button", v).forEach((b) => b.addEventListener("click", () => { S.statsTab = b.dataset.tab; viewStats(); }));
 }
@@ -1056,6 +1069,7 @@ async function viewStats() {
   setTitle("Stats", `Everything here was computed on this ${HOST()}`);
   S.statsTab = S.statsTab || "dictation";
   if (S.statsTab === "dictation") return viewDictationStats();
+  if (S.statsTab === "history") return viewHistory();
   const v = $("#view");
   const s = (S.stats = await call("stats"));
   if (S.view !== "stats" || S.statsTab !== "meetings") return;
@@ -1203,6 +1217,59 @@ async function viewDictationStats(opts = {}) {
   });
 }
 
+// Dictation history (opt-in): each dictation's audio, what was heard, the text
+// without AI cleanup and what was pasted — kept on this computer for N days.
+async function viewHistory() {
+  const v = $("#view");
+  const h = await call("dictationHistory");
+  if (S.view !== "stats" || S.statsTab !== "history") return;
+  const opts = [[0, "Off"], [1, "1 day"], [7, "7 days"], [30, "30 days"]];
+  const sel = `<select id="histDays">${opts.map(([d, l]) => `<option value="${d}" ${Number(h.days) === d ? "selected" : ""}>${l}</option>`).join("")}</select>`;
+  if (!h.days && !h.items.length) {
+    v.innerHTML = statsTabs() + `<div class="card panel"><h3>Dictation history is off</h3>
+      <div class="sub" style="margin-bottom:12px">Turn it on to keep each dictation — its audio, what was heard, the text without AI cleanup and what was pasted — on this ${HOST()} only, deleted automatically after the period you pick. Useful to re-copy something, or to see what the cleanup changed.</div>
+      <label style="display:flex;gap:10px;align-items:center">Keep for ${sel}</label></div>`;
+  } else {
+    const when = (t) => new Date(t * 1000).toLocaleString([], { weekday: "short", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
+    const rows = h.items.map((e) => `<div class="card hist" data-id="${esc(e.id)}">
+        <div class="hist-head"><b>${esc(when(e.t))}</b><span class="muted">${esc(e.app || "")} · ${fmtNum(e.words || 0)} words${e.enhanced ? " · AI-cleaned" : ""}</span>
+          <span class="hist-acts"><button class="btn" data-h="copy">${I.copy}Copy</button>${e.enhanced && e.plain && e.plain !== e.pasted ? `<button class="btn" data-h="plain">Copy without AI</button>` : ""}<button class="btn" data-h="case" title="Save as a test case: what it should have pasted, for checking future changes">Test case</button><button class="btn" data-h="del" title="Delete">✕</button></span></div>
+        <div class="hist-text">${esc(e.pasted || "")}</div>
+        ${e.enhanced && e.plain && e.plain !== e.pasted ? `<div class="hist-sub"><span class="muted">Without AI:</span> ${esc(e.plain)}</div>` : ""}
+        ${e.heard && e.heard !== e.plain ? `<div class="hist-sub"><span class="muted">Heard:</span> ${esc(e.heard)}</div>` : ""}
+        ${e.audioUrl ? `<audio controls preload="none" src="${esc(e.audioUrl)}"></audio>` : ""}
+      </div>`).join("");
+    v.innerHTML = statsTabs() + `<div class="hist-bar"><span class="muted">${fmtNum(h.items.length)} kept on this ${HOST()} · keep for</span> ${sel}
+      ${h.items.length ? `<button class="btn" id="histClear">Delete all</button>` : ""}</div>
+      ${rows || `<div class="card panel"><div class="sub">Nothing yet — your next dictations show up here.</div></div>`}`;
+    $$(".hist", v).forEach((row) => row.addEventListener("click", async (ev) => {
+      const b = ev.target.closest("button[data-h]");
+      if (!b) return;
+      const e = h.items.find((x) => x.id === row.dataset.id);
+      if (b.dataset.h === "copy") { await call("copyText", { text: e.pasted || "" }); toast("Copied"); }
+      if (b.dataset.h === "plain") { await call("copyText", { text: e.plain || "" }); toast("Copied the text without AI cleanup"); }
+      if (b.dataset.h === "del") { await call("deleteHistory", { id: e.id }); viewHistory(); }
+      if (b.dataset.h === "case") {
+        const expect = prompt("What should it have pasted? (Saved with the audio as a test case on this " + HOST() + ")", e.pasted || "");
+        if (expect === null) return;
+        const n = await call("saveTestCase", { id: e.id, expect });
+        toast(`Saved as test case (${n} in total)`);
+      }
+    }));
+    $("#histClear", v)?.addEventListener("click", async () => {
+      if (!confirm("Delete all kept dictations?")) return;
+      await call("deleteHistory", { all: true }); viewHistory();
+    });
+  }
+  $("#histDays", v)?.addEventListener("change", async (ev) => {
+    const days = Number(ev.target.value);
+    if (!days && !confirm("Turn history off? Everything kept so far is deleted.")) { ev.target.value = String(h.days); return; }
+    await call("setSetting", { key: "dictation_history_days", value: days });
+    viewHistory();
+  });
+  wireStatsTabs(v);
+}
+
 // The day card on the activity grid: shows on hover / focus; a click pins it
 // (click it again, elsewhere, or press Esc to let go).
 function wireDayCard(v, cells, todayIso) {
@@ -1254,8 +1321,11 @@ function wireDayCard(v, cells, todayIso) {
 
 // ---------- settings ----------
 
-function viewSettings() {
-  setTitle("Settings", "");
+function viewSettings(page = "settings") {
+  setTitle({ settings: "Settings", dictation: "Dictation", dictionary: "Dictionary", voices: "Voices" }[page] || "Settings",
+    { dictation: "Speak anywhere, text appears where the cursor is",
+      dictionary: "Names, replacements and snippets for dictation",
+      voices: "People recognized on the “Others” channel" }[page] || "");
   const cfg = S.config;
   const v = $("#view");
   if (!cfg) { v.innerHTML = ""; return; }
@@ -1274,7 +1344,7 @@ function viewSettings() {
   const dict = cfg.dictation || { status: "off", gestures: [], dictionary: { words: [], replacements: {}, snippets: {} } };
 
   v.innerHTML = `<div class="settings">
-    <div class="section-title">Audio devices</div>
+    ${page === "settings" ? `<div class="section-title">Audio devices</div>
     <div class="section-sub">Your mic becomes the “You” channel; system audio (what your ${HOST()} plays — the other people on the call) becomes “Others”.</div>
     <div class="card rows">
       ${row("Microphone", "The headset or mic you speak into.",
@@ -1293,6 +1363,8 @@ function viewSettings() {
       ${row("System audio only", `Record only what your ${HOST()} plays — no mic. For podcasts, lectures, webinars.`, sw("system_only", st.system_only))}
       ${row("Live transcript preview", "Types out a rough transcript while you record (Record view). The final transcript is made after you stop.", sw("live", st.live))}
       ${WIN() ? "" : row("Floating live window", "Also show the live transcript in a small window that stays on top of other apps during calls.", sw("float_live_window", st.float_live_window))}
+      ${WIN() ? "" : row("Detect calls", "When Zoom, Teams, FaceTime, Slack, Webex or a browser call starts using your microphone, EchoWrite offers to record it (reads only which app holds the mic, never its audio).", sw("detect_meetings", st.detect_meetings !== false))}
+      ${WIN() || st.detect_meetings === false ? "" : row("Record calls automatically", "Starts recording when a call app opens the microphone and stops 15 s after it lets go.", sw("auto_record_meetings", !!st.auto_record_meetings))}
       ${row("Auto-stop after silence", "Stops and saves when no audio is heard on any channel. The silent tail is trimmed.",
         `<select data-setting="auto_stop_minutes" style="min-width:150px">${[0, 5, 10, 15, 30, 60].map((m) => `<option value="${m}" ${Number(st.auto_stop_minutes) === m ? "selected" : ""}>${m ? `${m} minutes` : "Off"}</option>`).join("")}</select>`)}
     </div>
@@ -1307,7 +1379,7 @@ function viewSettings() {
          ${curModel && !curModel.cached ? (cfg.download ? `<span class="chip accent"><span class="spinner" style="width:9px;height:9px;border-width:1.5px"></span>Downloading…</span>` : `<button class="btn" data-action="downloadModel">${I.download}Download</button>`) : ""}`)}
     </div>
 
-    <div class="section-title">Voices</div>
+    ` : ""}${page === "voices" ? `
     <div class="section-sub">Tells apart the people on the “Others” channel by voice. Name a new voice once in its recording; it’s recognized in later meetings. Voiceprints stay on this ${HOST()}.</div>
     <div class="card rows">
       ${row("Recognize voices", cfg.voices.modelReady ? "Label others by name after each transcription." : "Needs the voice model (TitaNet, ~100 MB, one-time download).",
@@ -1317,7 +1389,7 @@ function viewSettings() {
         : row("Saved voices", "None yet. They appear here after you name a voice in a recording.", "")}
     </div>
 
-    <div class="section-title">Dictation</div>
+    ` : ""}${page === "dictation" ? `
     <div class="section-sub">Hold ${esc(dict.shortcut || "fn")} anywhere, speak, let go — your words are typed where the cursor is. Transcribed on this ${HOST()} with Parakeet; audio and text never leave it.${W(" Needs Accessibility permission for EchoWrite (System Settings → Privacy &amp; Security → Accessibility).", "")}</div>
     <div class="card rows">
       ${row("Dictation", dictStatus(dict),
@@ -1346,20 +1418,32 @@ function viewSettings() {
         "Cleans each dictation with a local AI model (Qwen2.5 7B): applies self-corrections (“3, no actually 4” → 4), writes numbers as digits, spells names from your dictionary, fixes punctuation, stutters and small grammar slips. Adds ~0.3–0.6 s and ~4.5 GB memory. Off = the fast rule-based cleanup.",
         `${dict.enhanceDownloading ? `<span class="chip accent"><span class="spinner" style="width:9px;height:9px;border-width:1.5px"></span>Downloading…</span>`
           : st.dictation_enhance && !dict.enhanceReady ? `<button class="btn" data-action="downloadEnhanceModel">${I.download}Download</button>` : ""}${sw("dictation_enhance", st.dictation_enhance)}`)}
+      ${row("Keep dictation history", "Keeps each dictation's audio and text on this " + HOST() + " for the period you pick (Stats → History). Off keeps nothing and deletes what was kept.",
+        `<select data-setting="dictation_history_days">${[[0, "Off"], [1, "1 day"], [7, "7 days"], [30, "30 days"]].map(([d, l]) => `<option value="${d}" ${Number(st.dictation_history_days || 0) === d ? "selected" : ""}>${l}</option>`).join("")}</select>`)}
       ${row("Keep stats", "Counts per dictation (words, length, app, time — never the text) for Stats → Dictation.", sw("dictation_stats", st.dictation_stats))}
     </div>
     <div class="card hotkeys" style="margin-top:10px">
       ${dict.gestures.map((g) => `<div class="hk"><span>${esc(g.label)}</span><span class="kbd">${esc(g.keys)}</span></div>`).join("")}
     </div>
-    <div class="section-sub" style="margin-top:14px">Dictionary — <b>Words</b>: names and terms to listen for, one per line or separated by commas (Zoya, Siobhan, iOS). Replacements and snippets: one per line as <span class="kbd">heard = typed</span>; replacements fix words the model mishears, snippets expand a spoken phrase into text.</div>
-    <div class="card" style="padding:14px 18px;display:grid;grid-template-columns:1fr 1fr;gap:14px">
-      <label style="grid-column:1/-1"><b style="font-size:12.5px">Words</b><textarea class="input dict" id="dictWords" rows="3" spellcheck="false" style="width:100%;max-width:none;background-image:none;padding:8px 10px;font:12px var(--mono);margin-top:6px">${esc(S.dictDraft?.words ?? (dict.dictionary.words || []).join("\n"))}</textarea></label>
-      <label><b style="font-size:12.5px">Replacements</b><textarea class="input dict" id="dictRepl" rows="6" spellcheck="false" style="width:100%;max-width:none;background-image:none;padding:8px 10px;font:12px var(--mono);margin-top:6px">${esc(S.dictDraft?.repl ?? dictLines(dict.dictionary.replacements))}</textarea></label>
-      <label><b style="font-size:12.5px">Snippets</b><textarea class="input dict" id="dictSnip" rows="6" spellcheck="false" style="width:100%;max-width:none;background-image:none;padding:8px 10px;font:12px var(--mono);margin-top:6px">${esc(S.dictDraft?.snip ?? dictLines(dict.dictionary.snippets))}</textarea></label>
-      <div style="grid-column:1/-1;display:flex;justify-content:flex-end"><button class="btn" id="dictSave">Save dictionary</button></div>
+    ` : ""}${page === "dictionary" ? `
+    <div class="section-sub">Everything here is saved as you go and used in every dictation on this ${HOST()}.</div>
+    <div class="card dict-card">
+      <div class="dict-head"><b>Words</b><span class="muted">Names and terms you say — the speech model listens for them and spells them exactly like this.</span></div>
+      <form class="dict-add" id="wordAdd"><input class="input" id="wordIn" placeholder="Add a name or word… (Enter; several: Zoya, Siobhan, iOS)" autocomplete="off" spellcheck="false"><button class="btn" type="submit">Add</button></form>
+      <div class="chips" id="wordChips">${(dict.dictionary.words || []).map((w) => `<span class="chip word">${esc(w)}<button type="button" data-del-word="${esc(w)}" title="Remove">×</button></span>`).join("") || `<span class="muted">No words yet.</span>`}</div>
+    </div>
+    <div class="card dict-card">
+      <div class="dict-head"><b>Replacements</b><span class="muted">When the model keeps writing one thing for another (“clawed” for “Claude”).</span></div>
+      <form class="dict-add pair" id="replAdd"><input class="input" id="replFrom" placeholder="It writes…" autocomplete="off" spellcheck="false"><span class="arrow">→</span><input class="input" id="replTo" placeholder="You want…" autocomplete="off" spellcheck="false"><button class="btn" type="submit">Add</button></form>
+      <div class="pairs">${Object.entries(dict.dictionary.replacements || {}).map(([k, x]) => `<div class="pair-row"><span>${esc(k)}</span><span class="arrow">→</span><b>${esc(x)}</b><button type="button" class="x" data-del-repl="${esc(k)}" title="Remove">×</button></div>`).join("") || `<span class="muted">None yet.</span>`}</div>
+    </div>
+    <div class="card dict-card">
+      <div class="dict-head"><b>Snippets</b><span class="muted">Say a phrase, get longer text (an email address, a signature, a link).</span></div>
+      <form class="dict-add pair" id="snipAdd"><input class="input" id="snipFrom" placeholder="You say… (“my email”)" autocomplete="off" spellcheck="false"><span class="arrow">→</span><textarea class="input" id="snipTo" rows="1" placeholder="It types… (you@example.com)" spellcheck="false"></textarea><button class="btn" type="submit">Add</button></form>
+      <div class="pairs">${Object.entries(dict.dictionary.snippets || {}).map(([k, x]) => `<div class="pair-row"><span>${esc(k)}</span><span class="arrow">→</span><b class="snip">${esc(x)}</b><button type="button" class="x" data-del-snip="${esc(k)}" title="Remove">×</button></div>`).join("") || `<span class="muted">None yet.</span>`}</div>
     </div>
 
-    ${cfg.hotkeys.length ? `<div class="section-title">Keyboard shortcuts</div>
+    ` : ""}${page === "settings" ? `${cfg.hotkeys.length ? `<div class="section-title">Keyboard shortcuts</div>
     <div class="section-sub">Work system-wide, even when EchoWrite is in the background.</div>
     <div class="card hotkeys">
       ${cfg.hotkeys.map((h) => `<div class="hk ${h.ok ? "" : "fail"}"><span>${esc(h.label)}${h.ok ? "" : ' <span class="chip warn">In use by another app</span>'}</span><span class="kbd">${esc(h.keys)}</span></div>`).join("")}
@@ -1374,11 +1458,14 @@ function viewSettings() {
       ${row("Diagnostics", "Recorder output is written to a log file.", `<button class="btn" data-action="showLog">${I.doc}Show log</button>`)}
     </div>
     <div class="muted" style="margin:18px 2px 0;font-size:12px">EchoWrite ${esc(cfg.version)} · recording + transcription run entirely on this ${HOST()}.</div>
-  </div>`;
+  ` : ""}</div>`;
 
   $$("[data-device]", v).forEach((s) => s.addEventListener("change", () => call("setDevice", { kind: s.dataset.device, name: s.value })));
   $$("[data-setting]", v).forEach((el) => el.addEventListener("change", () => {
-    const value = el.type === "checkbox" ? el.checked : el.dataset.setting === "auto_stop_minutes" ? Number(el.value) : el.value;
+    if (el.dataset.setting === "dictation_history_days" && !Number(el.value) && !confirm("Turn history off? Everything kept so far is deleted.")) {
+      el.value = String(S.config?.settings?.dictation_history_days || 0); return;
+    }
+    const value = el.type === "checkbox" ? el.checked : ["auto_stop_minutes", "dictation_history_days"].includes(el.dataset.setting) ? Number(el.value) : el.value;
     call("setSetting", { key: el.dataset.setting, value });
   }));
   $$("#engine button", v).forEach((b) => b.addEventListener("click", () => call("setSetting", { key: "engine", value: b.dataset.engine })));
@@ -1387,8 +1474,6 @@ function viewSettings() {
     $$("[data-style]", v).forEach((x) => { styles[x.dataset.style] = x.value; });
     call("setSetting", { key: "dictation_styles", value: styles });
   }));
-  const draft = () => { S.dictDraft = { words: $("#dictWords").value, repl: $("#dictRepl").value, snip: $("#dictSnip").value }; };
-  $$("textarea.dict", v).forEach((t) => t.addEventListener("input", draft));
   $("#shortcutAdd", v)?.addEventListener("click", async () => {
     try { await call("recordShortcut"); } catch (e) { toast(String(e.message || e), "err"); }
   });
@@ -1397,12 +1482,36 @@ function viewSettings() {
   }));
   $("#shortcutCancel", v)?.addEventListener("click", () => call("cancelShortcut"));
 
-  $("#dictSave", v)?.addEventListener("click", async () => {
-    await call("saveDictionary", { words: $("#dictWords").value.split(/[\n,;]+/).map((w) => w.trim()).filter(Boolean),
-      replacements: parseDict($("#dictRepl").value), snippets: parseDict($("#dictSnip").value) });
-    S.dictDraft = null;
-    toast("Dictionary saved");
+  // Dictionary: every add / remove saves the whole dictionary at once.
+  const D = () => ({ words: [...(dict.dictionary.words || [])], replacements: { ...(dict.dictionary.replacements || {}) },
+                     snippets: { ...(dict.dictionary.snippets || {}) } });
+  const saveDict = async (d, msg) => {
+    try { await call("saveDictionary", d); if (msg) toast(msg); } catch (e) { toast(String(e.message || e), "err"); }
+  };
+  $("#wordAdd", v)?.addEventListener("submit", (ev) => {
+    ev.preventDefault();
+    const d = D(), have = new Set(d.words.map((w) => w.toLowerCase()));
+    const add = $("#wordIn").value.split(/[\n,;]+/).map((w) => w.trim().replace(/\s+/g, " ")).filter((w) => w && !have.has(w.toLowerCase()));
+    if (!add.length) { $("#wordIn").value = ""; return; }
+    d.words.push(...add);
+    S.focusAfter = "#wordIn";
+    saveDict(d, add.length === 1 ? `Added “${add[0]}”` : `Added ${add.length} words`);
   });
+  $$("[data-del-word]", v).forEach((b) => b.addEventListener("click", () => {
+    const d = D(); d.words = d.words.filter((w) => w !== b.dataset.delWord); saveDict(d);
+  }));
+  const pairAdd = (form, from, to, key, label) => $(form, v)?.addEventListener("submit", (ev) => {
+    ev.preventDefault();
+    const k = $(from).value.trim(), x = $(to).value.trim();
+    if (!k || !x) { toast(`Fill in both sides of the ${label}`, "err"); return; }
+    const d = D(); d[key][k] = x; S.focusAfter = from; saveDict(d, `Added ${label} “${k}”`);
+  });
+  pairAdd("#replAdd", "#replFrom", "#replTo", "replacements", "replacement");
+  pairAdd("#snipAdd", "#snipFrom", "#snipTo", "snippets", "snippet");
+  $$("[data-del-repl]", v).forEach((b) => b.addEventListener("click", () => { const d = D(); delete d.replacements[b.dataset.delRepl]; saveDict(d); }));
+  $$("[data-del-snip]", v).forEach((b) => b.addEventListener("click", () => { const d = D(); delete d.snippets[b.dataset.delSnip]; saveDict(d); }));
+  $("#snipTo", v)?.addEventListener("keydown", (ev) => { if (ev.key === "Enter" && !ev.shiftKey) { ev.preventDefault(); $("#snipAdd").requestSubmit(); } });
+  if (S.focusAfter && $(S.focusAfter, v)) { $(S.focusAfter, v).focus(); S.focusAfter = null; }
 }
 
 function updateText(cfg) {
@@ -1770,7 +1879,7 @@ on("library", async () => {
 
 on("update", (u) => {
   S.update = u;
-  if (S.view === "settings") { const y = $("#view").scrollTop; viewSettings(); $("#view").scrollTop = y; }
+  if (SETTINGS_PAGES.includes(S.view)) rerenderSettings();
 });
 
 on("reload", () => location.reload());
@@ -1779,7 +1888,7 @@ on("shortcut", (ev) => {
   S.shortcutRec = ev.state === "recording" ? "recording" : null;
   if (ev.state === "saved") toast(`Added shortcut: ${ev.label}`);
   if (ev.state === "rejected") toast(ev.reason || "That shortcut can't be used", "err");
-  if (S.view === "settings") { const y = $("#view").scrollTop; viewSettings(); $("#view").scrollTop = y; }
+  if (SETTINGS_PAGES.includes(S.view)) rerenderSettings();
 });
 
 on("dictated", () => {
@@ -1790,11 +1899,7 @@ on("config", (cfg) => {
   S.config = cfg;
   recCtlKey = "";
   renderRecControl();
-  if (S.view === "settings") {
-    const y = $("#view").scrollTop;
-    viewSettings();
-    $("#view").scrollTop = y;
-  }
+  if (SETTINGS_PAGES.includes(S.view)) rerenderSettings();
   if (S.view === "live" && S.rec.status === "idle") viewLive();
 });
 

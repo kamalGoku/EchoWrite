@@ -108,6 +108,16 @@ if [[ $APP == 1 ]]; then
   rm -rf build dist
   venv/bin/python setup_app.py py2app > /tmp/echowrite_py2app.log 2>&1 || { echo "py2app failed — see /tmp/echowrite_py2app.log"; exit 1; }
   echo "built $ROOT/dist/EchoWrite.app ($(du -sh dist/EchoWrite.app | cut -f1)) — it runs this checkout's venv, so keep the repo where it is (rebuild if you move it)"
+  # A stable signature keeps Accessibility / Microphone granted across rebuilds
+  # (ad-hoc signing gives every build a new identity). tools/make_signing_identity.sh
+  # creates the local identity once; without it the build stays ad-hoc.
+  if security find-identity -v -p codesigning 2>/dev/null | grep -q '"EchoWrite Local Signing"'; then
+    codesign --force --deep --sign "EchoWrite Local Signing" dist/EchoWrite.app >/tmp/echowrite_codesign.log 2>&1 \
+      && echo "signed with EchoWrite Local Signing (permissions survive rebuilds)" \
+      || warn "signing failed (see /tmp/echowrite_codesign.log) — the app stays ad-hoc signed"
+  else
+    echo "ad-hoc signed: Accessibility must be re-granted after each rebuild (run tools/make_signing_identity.sh once to avoid that)"
+  fi
   if [[ $INSTALL_APP == 1 ]]; then
     if pgrep -f "/Applications/EchoWrite.app/Contents/MacOS/EchoWrite" >/dev/null; then
       if pgrep -f record_meeting.py >/dev/null; then

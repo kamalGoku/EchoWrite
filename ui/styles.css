@@ -754,6 +754,37 @@ i.hm.today { box-shadow: inset 0 0 0 1.5px rgba(106, 79, 240, .55); }
 .app-row .track span { display: block; height: 100%; border-radius: 4px; background: linear-gradient(90deg, #3b6cf0, #6a4ff0); }
 .app-row b { width: 52px; text-align: right; font-weight: 600; }
 
+/* dictionary page */
+.card.dict-card { padding: 14px 18px; margin-bottom: 12px; }
+.dict-head { display: flex; flex-direction: column; gap: 2px; margin-bottom: 10px; font-size: 13px; }
+.dict-head .muted { font-size: 12px; }
+.dict-add { display: flex; gap: 8px; align-items: center; margin-bottom: 10px; }
+.dict-add .input { flex: 1; max-width: none; background-image: none; padding-right: 10px; }
+.dict-add.pair textarea.input { resize: vertical; min-height: 32px; font: inherit; }
+.dict-add .arrow, .pair-row .arrow { color: var(--muted); }
+.chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.chip.word { font-size: 12.5px; padding: 3px 4px 3px 10px; display: inline-flex; align-items: center; gap: 4px; }
+.chip.word button, .pair-row .x { border: 0; background: transparent; color: var(--muted); cursor: pointer; font-size: 14px; line-height: 1; padding: 0 5px; border-radius: 4px; }
+.chip.word button:hover, .pair-row .x:hover { color: var(--text); background: var(--line); }
+.pairs { display: flex; flex-direction: column; }
+.pair-row { display: flex; align-items: center; gap: 10px; padding: 6px 2px; border-top: 1px solid var(--line); font-size: 13px; }
+.pair-row:first-child { border-top: 0; }
+.pair-row b { font-weight: 600; }
+.pair-row b.snip { white-space: pre-wrap; font-weight: 500; }
+.pair-row .x { margin-left: auto; }
+
+/* dictation history */
+.hist-bar { display: flex; align-items: center; gap: 10px; margin: 0 0 12px; font-size: 12.5px; }
+.hist-bar #histClear { margin-left: auto; }
+.hist-bar select, .card.panel #histDays { width: auto; min-width: 110px; }
+.card.hist { padding: 12px 16px; margin-bottom: 10px; }
+.hist-head { display: flex; align-items: center; gap: 10px; font-size: 12.5px; }
+.hist-acts { margin-left: auto; display: flex; gap: 6px; }
+.hist-acts .btn { padding: 3px 9px; font-size: 12px; }
+.hist-text { margin: 8px 0 4px; font-size: 14px; line-height: 1.5; white-space: pre-wrap; user-select: text; -webkit-user-select: text; }
+.hist-sub { font-size: 12px; color: var(--text-2); margin-top: 3px; user-select: text; -webkit-user-select: text; }
+.card.hist audio { width: 100%; height: 30px; margin-top: 8px; }
+
 /* dictation shortcuts */
 .shortcuts { display: inline-flex; flex-wrap: wrap; gap: 6px; }
 .kbd.sc { font-size: 12.5px; padding: 3px 4px 3px 9px; display: inline-flex; align-items: center; gap: 4px; }
