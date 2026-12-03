@@ -69,7 +69,8 @@ Compare two Macs yourself: `./venv/bin/python tools/bench_dictation.py`.
 - Transcribes each channel separately (Parakeet-TDT v2 on MLX, or faster-whisper) and merges them into a `ME:` / `OTHERS:` conversation.
 - **Saved voices**: tells the people on the call apart, names them from voiceprints you saved earlier, and does it live during the call.
 - **Detects calls** (macOS): when Zoom, Teams, FaceTime, Slack, Webex or a browser call opens your mic, EchoWrite offers to record. It can also start and stop recording by itself.
-- **Imports** any audio or video file (mp3, m4a, mp4, mov, webm…) and transcribes it.
+- **Imports** any audio or video file (mp3, m4a, mp4, mov, webm…) and transcribes it, with live progress.
+- **Works on speakers too**: when your mic hears the other side through your speakers, EchoWrite removes their voice from your channel (WebRTC echo cancellation, on your machine).
 - Timestamped notes while you record, a live transcript, level meters, auto-stop after silence, and full-text search across every meeting.
 
 **Dictation**
@@ -219,9 +220,9 @@ A 🎙 item appears in the menu bar and the main window opens (turn that off in 
 - **Recordings**: every recording grouped by day, with its title, duration, transcript status and a *talk-share* bar (how much of the conversation was you).
   - **Search** titles **and full transcript text** (⌘F); results show the matching lines. Recordings you renamed by hand (e.g. `Client_Interview.txt`) are matched back to their WAV through the transcript's timestamp header, and the file name becomes the title.
   - **Open** one to read it as a conversation (You / Others) and **play the audio**: click any line to jump there, Space plays/pauses, speed goes from 1× to 2×, and "Follow" keeps the spoken line in view. From there you can also find within it, rename it (click the title), copy it, re-transcribe it, or move it to the Trash.
-  - **Import** audio or video files (several at once; mp3, m4a, wav, mp4, mov, webm…). Each one is decoded locally to a WAV named after the file and transcribed, one after another. No ffmpeg is needed for this.
+  - **Import** audio or video files (several at once; mp3, m4a, wav, mp4, mov, webm…). Each one is decoded locally to a WAV named after the file and transcribed, one after another. No ffmpeg is needed for this. A progress bar above the list shows each step and the files still waiting. When an import finishes, it opens. It's listed by when you imported it, with an **Imported** chip that shows the file's own date.
   - **Delete several at once**: click **Select** (or ⌘-click a row), ⇧-click for a range, ⌘A for all, then **Move to Trash** (or ⌫). Every file of each recording (audio, transcript, notes, renamed copies) goes to the macOS Trash, so you can restore it.
-  - Recordings without a transcript get a **Transcribe** button, which runs `--transcribe-only` in the background.
+  - Recordings without a transcript get a **Transcribe** button, which runs `--transcribe-only` in the background. While a transcript is being made, its **Transcribing** chip shows the percentage done.
 - **Notes while you record**: type in the Notes box on the Record view (or press ⌃⌥⌘N from any app to jump there) and press Enter. Each note is stamped with the current recording time and lands in the transcript at that moment, between what was said:
   ```
   [15:12:40 / 12:31] OTHERS: we can probably get it out by end of week
@@ -239,7 +240,7 @@ A 🎙 item appears in the menu bar and the main window opens (turn that off in 
   This needs the voice model (TitaNet-large, ~100 MB), a one-time download on the Voices page. Your own mic channel is always `ME`; recognition only splits the Others channel.
 - **Record**: a pre-flight checklist (mic connected? system audio available?), then a big timer, **live input level meters** for You and Others (with a warning if a channel stays silent), and the live transcript when it's turned on.
 - **Stats**: recordings, hours, words, your talk share, hours per week and storage used. Dictation stats and history are on their own tabs.
-- **Settings**: mic, system-audio-only, live preview, call detection, auto-stop, engine + model (with a one-click download for models not yet on disk), shortcuts, open at login and updates.
+- **Settings**: mic, system-audio-only, live preview, call detection, speaker echo removal, auto-stop, engine + model (with a one-click download for models not yet on disk), shortcuts, open at login and updates.
 
 **Detect calls** (macOS 14.2+, Settings → Recording, on by default): when Zoom, Teams, FaceTime, Slack, Webex, Discord, WhatsApp or a browser call starts using your microphone, a notification offers to record it; click it to start. Turn on **Record calls automatically** and EchoWrite starts by itself, then stops 15 s after the call app lets go of the mic. EchoWrite only checks *which* app holds the mic, never its audio.
 
@@ -368,6 +369,9 @@ Was anything playing? On a Mac, EchoWrite also needs System Audio Recording perm
 
 **Left channel is silent**
 The wrong mic was picked, or your headset's mic is muted at the OS level. Check System Settings → Sound → Input, then run `--reconfigure`.
+
+**On speakers (no headset), the other side's words also show up as ME**
+The mic hears your speakers. EchoWrite detects that and removes the other side's voice from your channel, in the transcript and in the live preview. You can set this in Settings → Recording → **Speaker echo removal**: Automatic / Always / Off. The WAV keeps the raw mic, so Re-transcribe also works on older recordings. Words you say *while* someone else talks can be partly lost, so a headset is still the best setup.
 
 **"Transcription failed" with `FFmpeg is not installed or not in your PATH`**
 Recordings over 10 minutes need ffmpeg (`brew install ffmpeg`). The recorder adds `/opt/homebrew/bin` and `/usr/local/bin` to its own PATH, because apps launched from the Dock don't inherit your shell's PATH. The WAV is kept, so you can re-transcribe it from the app or with `--transcribe-only`.
@@ -527,6 +531,7 @@ Downloaded on your machine by the installer or a Download button (not part of th
 | NVIDIA TitaNet-large via [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) | voice recognition (optional) | CC BY 4.0 (model), Apache-2.0 (sherpa-onnx) |
 | [parakeet-mlx](https://github.com/senstella/parakeet-mlx), [MLX](https://github.com/ml-explore/mlx), [mlx-lm](https://github.com/ml-explore/mlx-lm) | running the models on Apple Silicon | Apache-2.0 / MIT |
 | [PyAV](https://github.com/PyAV-Org/PyAV) (a faster-whisper dependency) | decoding imported audio/video files | BSD-3-Clause |
+| [LiveKit Python SDK](https://github.com/livekit/python-sdks) (its WebRTC AudioProcessingModule, used offline) | speaker echo removal | Apache-2.0 (SDK), BSD-3-Clause (WebRTC) |
 
 Thanks also to the open-source dictation community: ideas from the FreeFlow and SpeakoFlow projects shaped EchoWrite's Enhance safety checks.
 

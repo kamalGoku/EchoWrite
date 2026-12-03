@@ -141,6 +141,7 @@ VOICE_SAME_VOICE_SIM = 0.75   # two voices' centroids this close are one person
 VOICE_MIN_NEW_SPEAKER_S = 30.0  # speech a *new* voice needs (fragments fold in)
 VOICE_SAVE_MIN_SPREAD = 0.55  # don't save a voiceprint whose lines disagree
 LIVE_NAMES_SUFFIX = ".livenames.json"   # names given live, per recording
+IMPORT_SUFFIX = ".import.json"           # imported file: source name, its date, when imported (echowrite_library)
 VOICE_INHERIT_S = 10.0      # an unplaced line takes a labelled neighbour's voice
 # Live preview (--live, Parakeet): each OTHERS utterance is matched against
 # the saved voiceprints only — new voices stay plain OTHERS until named after
@@ -166,6 +167,44 @@ AUTO_STOP_TAIL_S = 2.0
 # unplugged): pad it with silence instead of trimming the other side.
 ALIGN_PAD_THRESHOLD_S = 1.0
 _WARNED: set[str] = set()
+
+
+class _Progress:
+    """--progress-file: a tiny JSON {"stage": …, "pct": 0-100 or null} the app
+    polls to show what a background transcription / import is doing. Written
+    at most twice a second; never raises."""
+    path: Path | None = None
+    stage = ""
+    span = (0.0, 1.0)       # this stage's share of the whole job: one 0-100 % across stages
+    offset = 0.0            # an import's conversion takes the first few %
+    _last = 0.0
+
+    @classmethod
+    def set(cls, stage: str, frac: float | None = 0.0, span: tuple = (0.0, 1.0)) -> None:
+        o = cls.offset
+        cls.stage, cls.span = stage, (o + span[0] * (1 - o), o + span[1] * (1 - o))
+        cls._write(frac, force=True)
+
+    @classmethod
+    def update(cls, frac: float | None) -> None:
+        cls._write(frac)
+
+    @classmethod
+    def _write(cls, frac, force: bool = False) -> None:
+        if cls.path is None:
+            return
+        now = time.time()
+        if not force and now - cls._last < 0.5:
+            return
+        cls._last = now
+        lo, hi = cls.span
+        pct = None if frac is None else max(0, min(100, int((lo + frac * (hi - lo)) * 100)))
+        try:
+            tmp = cls.path.with_name(cls.path.name + ".tmp")
+            tmp.write_text(json.dumps({"stage": cls.stage, "pct": pct}))
+            os.replace(tmp, cls.path)
+        except OSError:
+            pass
 
 
 def _warn_once(msg: str) -> None:
@@ -955,6 +994,7 @@ def record_stereo(
     live_interim: bool = False,
     notes: "_NoteTaker | None" = None,
     live_voices: "_LiveVoices | None" = None,
+    echo: str = "auto",
 ) -> np.ndarray:
     """Record from two input devices in parallel into a stereo float32 array.
     If live_model is provided, also stream rough live transcripts to stdout
@@ -1015,13 +1055,22 @@ def record_stereo(
         utterances = (_LiveUtterances("ME", tx, live_interim),
                       _LiveUtterances("OTHERS", tx, live_interim, voices=live_voices))
     live_interval = LIVE_TICK_S if utterances else LIVE_INTERVAL_S
+    live_echo: "_LiveEcho | None | bool" = None if echo != "off" else False
 
     def live_tick():
-        nonlocal mic_chunks_done, sys_chunks_done
+        nonlocal mic_chunks_done, sys_chunks_done, live_echo
         mic_pending = mic_chunks[mic_chunks_done:]
         sys_pending = sys_chunks[sys_chunks_done:]
         mic_chunks_done = len(mic_chunks)
         sys_chunks_done = len(sys_chunks)
+        if live_echo is not False:
+            try:
+                if live_echo is None:          # first tick: load it here, not before "recording"
+                    live_echo = _LiveEcho(echo)
+                mic_pending = live_echo.feed(mic_pending, sys_pending)
+            except Exception as e:  # noqa: BLE001 — preview only: fall back to the raw mic
+                live_echo = False
+                _warn_once(f"live echo cancellation off: {e!r}")
         if utterances:
             utterances[0].feed(mic_pending)
             utterances[1].feed(sys_pending)
@@ -1194,6 +1243,159 @@ def record_stereo(
 
 
 SYS_GAP_PAD_S = 0.3   # OTHERS further behind ME than this = silence the tap didn't send: pad it
+
+# Echo cancellation (2026-12-03): on speakers (no headset) the mic hears the
+# other side, so every OTHERS line came back as a copy on ME. The OTHERS
+# channel *is* the far-end reference, so WebRTC's AEC3 (livekit's
+# AudioProcessingModule, Apache-2.0, local) removes it from ME. "auto" only
+# cancels when the channels show speaker echo: measured envelope correlation
+# 0.93 on a MacBook-speaker call vs <= 0.31 on 14 headset calls. The WAV keeps
+# the raw mic; only the transcript (and the live preview) use the cleaned copy.
+ECHO_MODES = ("auto", "on", "off")
+ECHO_DETECT_SCORE = 0.6
+ECHO_FRAME = SAMPLE_RATE // 100          # AEC3 works in 10 ms frames
+ECHO_MAX_LAG_FRAMES = 30                 # speaker -> mic delay searched: 0-300 ms
+ECHO_MIN_FRAMES = 500                    # need >= 5 s of the other side talking to judge
+ECHO_LIVE_WINDOW_FRAMES = 3000           # live: judge over the last 30 s…
+ECHO_LIVE_CHECK_S = 5.0                  # …every 5 s
+
+
+def _echo_score_env(e_me: np.ndarray, e_oth: np.ndarray) -> float:
+    """How much ME follows OTHERS (log-envelope correlation at the best lag
+    0-300 ms, over frames where OTHERS is talking). ~0.9 = speaker echo."""
+    n = min(len(e_me), len(e_oth))
+    if n <= ECHO_MAX_LAG_FRAMES + ECHO_MIN_FRAMES:
+        return 0.0
+    a = np.log(e_me[:n] + 1e-5)
+    b = np.log(e_oth[:n] + 1e-5)
+    best = 0.0
+    for k in range(ECHO_MAX_LAG_FRAMES + 1):
+        x, y = a[k:], b[:n - k]
+        m = y > np.log(0.005)
+        if m.sum() < ECHO_MIN_FRAMES:
+            return 0.0
+        xs, ys = x[m], y[m]
+        if xs.std() < 1e-6 or ys.std() < 1e-6:
+            continue
+        best = max(best, float(np.corrcoef(xs, ys)[0, 1]))
+    return best
+
+
+def _envelope(x: np.ndarray) -> np.ndarray:
+    n = len(x) // ECHO_FRAME * ECHO_FRAME
+    return np.sqrt(np.mean(x[:n].reshape(-1, ECHO_FRAME) ** 2, axis=1))
+
+
+def echo_score(me: np.ndarray, others: np.ndarray) -> float:
+    return _echo_score_env(_envelope(me), _envelope(others))
+
+
+class _EchoCanceller:
+    """Stateful AEC: feed aligned mic + reference (OTHERS) samples in any
+    sizes; returns the cleaned mic for every complete 10 ms frame."""
+
+    def __init__(self) -> None:
+        from livekit import rtc          # lazy: ~1.4 s cold import
+        self._rtc = rtc
+        self._apm = rtc.AudioProcessingModule(echo_cancellation=True, noise_suppression=False,
+                                              high_pass_filter=True, auto_gain_control=False)
+        self._mic = np.zeros(0, np.float32)
+        self._ref = np.zeros(0, np.float32)
+        self.env_me: list[float] = []    # 10 ms RMS of what was processed (for live detection)
+        self.env_oth: list[float] = []
+
+    def process(self, mic: np.ndarray, ref: np.ndarray, flush: bool = False) -> np.ndarray:
+        rtc, F = self._rtc, ECHO_FRAME
+        self._mic = np.concatenate([self._mic, mic]) if len(self._mic) else mic
+        self._ref = np.concatenate([self._ref, ref]) if len(self._ref) else ref
+        if flush and len(self._ref) < len(self._mic):          # the rest of OTHERS was silence
+            self._ref = np.concatenate([self._ref, np.zeros(len(self._mic) - len(self._ref), np.float32)])
+        n = min(len(self._mic), len(self._ref)) // F * F
+        if n == 0:
+            return np.zeros(0, np.float32)
+        m16 = (np.clip(self._mic[:n], -1, 1) * 32767).astype(np.int16)
+        r16 = (np.clip(self._ref[:n], -1, 1) * 32767).astype(np.int16)
+        out = np.empty(n, np.int16)
+        report = n > 60 * SAMPLE_RATE
+        for i in range(0, n, F):
+            if report and i % (F * 500) == 0:
+                _Progress.update(i / n)
+            self._apm.process_reverse_stream(rtc.AudioFrame(r16[i:i + F].tobytes(), SAMPLE_RATE, 1, F))
+            f = rtc.AudioFrame(m16[i:i + F].tobytes(), SAMPLE_RATE, 1, F)
+            self._apm.process_stream(f)
+            out[i:i + F] = np.frombuffer(f.data, np.int16)
+        self.env_me.extend(_envelope(self._mic[:n]).tolist())
+        self.env_oth.extend(_envelope(self._ref[:n]).tolist())
+        self._mic, self._ref = self._mic[n:], self._ref[n:]
+        return out.astype(np.float32) / 32767
+
+
+def echo_cancel_channel(me: np.ndarray, others: np.ndarray, mode: str = "auto") -> np.ndarray:
+    """The ME channel with the speaker echo of OTHERS removed (mode on, or
+    auto when echo is detected); otherwise ME unchanged. Never raises."""
+    if mode == "off" or len(me) < SAMPLE_RATE:
+        return me
+    try:
+        score = echo_score(me, others)
+        if mode == "auto" and score < ECHO_DETECT_SCORE:
+            return me
+        t0 = time.time()
+        print(f"  removing speaker echo from ME (echo score {score:.2f})...", flush=True)
+        _Progress.set("Removing speaker echo", 0.0, (0.0, 0.1))
+        ec = _EchoCanceller()
+        n = min(len(me), len(others))
+        out = ec.process(np.ascontiguousarray(me[:n], np.float32),
+                         np.ascontiguousarray(others[:n], np.float32))
+        cleaned = np.zeros(len(me), np.float32)
+        cleaned[:len(out)] = out
+        print(f"  echo removed in {time.time() - t0:.0f} s", flush=True)
+        return cleaned
+    except Exception as e:  # noqa: BLE001 — never lose the transcript to it
+        print(f"  echo cancellation skipped: {e!r}", flush=True)
+        return me
+
+
+class _LiveEcho:
+    """Live preview: runs the canceller on the incoming audio and, once echo
+    is detected (auto) or always (on), hands the live ME transcriber the
+    cleaned mic instead of the raw one."""
+
+    def __init__(self, mode: str) -> None:
+        self.mode = mode
+        self.ec = _EchoCanceller()
+        self.on = mode == "on"
+        self._checked = time.time()
+        self._ref_skip = 0          # OTHERS samples already stood in for by silence
+        self._raw_out = 0           # mic samples handed out raw (before echo was detected)
+        self._clean_pos = 0         # mic samples the canceller has produced
+
+    def feed(self, mic_pending: list, sys_pending: list) -> list:
+        mic = (np.concatenate(mic_pending, axis=0)[:, 0] if mic_pending else np.zeros(0, np.float32))
+        ref = (np.concatenate(sys_pending, axis=0)[:, 0] if sys_pending else np.zeros(0, np.float32))
+        if self._ref_skip:
+            k = min(self._ref_skip, len(ref))
+            ref, self._ref_skip = ref[k:], self._ref_skip - k
+        ec = self.ec
+        ahead = len(ec._mic) + len(mic) - len(ec._ref) - len(ref)
+        if ahead > SAMPLE_RATE:     # the tap sends nothing in silence: don't stall ME
+            ref = np.concatenate([ref, np.zeros(ahead, np.float32)])
+            self._ref_skip += ahead  # keep_sys will pad this same gap later; drop it then
+        out = ec.process(mic, ref)
+        start, self._clean_pos = self._clean_pos, self._clean_pos + len(out)
+        del ec.env_me[:-ECHO_LIVE_WINDOW_FRAMES], ec.env_oth[:-ECHO_LIVE_WINDOW_FRAMES]
+        if not self.on and time.time() - self._checked >= ECHO_LIVE_CHECK_S:
+            self._checked = time.time()
+            score = _echo_score_env(np.array(ec.env_me), np.array(ec.env_oth))
+            if score >= ECHO_DETECT_SCORE:
+                self.on = True
+                print(f"  speaker echo on the mic (score {score:.2f}) — removing it from ME", flush=True)
+        if not self.on:
+            self._raw_out += len(mic)
+            return mic_pending
+        if self._raw_out > start:   # just switched: those samples already went out raw
+            out = out[self._raw_out - start:]
+            self._raw_out = 0
+        return [out[:, None]] if len(out) else []
 MIC_WARMUP_S = 10.0   # measured: a Bluetooth headset (BW-FYE7) took ~6.5 s to switch profiles
 
 
@@ -1398,7 +1600,8 @@ def _whisper_chan_segments(channel: np.ndarray, sr: int, label: str, model: Whis
     windows = get_speech_timestamps(
         audio16, vad_options=VadOptions(min_silence_duration_ms=500)
     )
-    for w in windows:
+    for i, w in enumerate(windows):
+        _Progress.update(i / max(1, len(windows)))
         offset = w["start"] / WHISPER_RATE
         clip = audio16[w["start"]:w["end"]]
         if len(clip) < int(WHISPER_RATE * 0.2):  # skip <200ms blips
@@ -1437,6 +1640,7 @@ def _parakeet_chan_segments(channel: np.ndarray, sr: int, label: str, model):
                 chunk_duration=PARAKEET_CHUNK_DURATION_S,
                 overlap_duration=PARAKEET_OVERLAP_DURATION_S,
                 decoding_config=decoding_config,
+                chunk_callback=lambda cur, total: _Progress.update(cur / max(1, total)),
             )
         finally:
             tmp_path.unlink(missing_ok=True)
@@ -1784,6 +1988,7 @@ def transcribe(
     engine: str = "whisper",
     voices: bool = True,
     live_names: list | None = None,
+    echo: str = "auto",
 ) -> str:
     """Transcribe each channel separately, label as ME (mic/left)
     and OTHERS (system/right), then merge by start time. Lines are stamped
@@ -1808,6 +2013,7 @@ def transcribe(
                 for t, text in read_notes(notes_path_for(wav_path))]
 
     if audio.shape[1] != 2:
+        _Progress.set("Transcribing", 0.0)
         # mono fallback: transcribe whole thing as one speaker
         print("  transcribing (system audio)...")
         if engine == "parakeet":
@@ -1826,13 +2032,21 @@ def transcribe(
     else:
         chan_fn = lambda ch, lbl: _whisper_chan_segments(ch, sr, lbl, model)
 
+    me_raw = audio[:, 0]
+    me_audio = echo_cancel_channel(me_raw, audio[:, 1], echo)
+    first = 0.1 if me_audio is not me_raw else 0.0            # echo removal ran: it took 0-10 %
+    del me_raw
     print("  transcribing ME (mic)...")
-    me = list(chan_fn(audio[:, 0], "ME"))
+    _Progress.set("Transcribing your side", 0.0, (first, 0.5))
+    me = list(chan_fn(me_audio, "ME"))
+    del me_audio
     print("  transcribing OTHERS (system audio)...")
+    _Progress.set("Transcribing the other side", 0.0, (0.5, 0.9 if voices else 1.0))
     others = list(chan_fn(audio[:, 1], "OTHERS"))
     if voices:
         if live_names is None:      # re-transcribe: names given while recording
             live_names = read_live_names(live_names_path_for(wav_path))
+        _Progress.set("Recognising voices", 0.0, (0.9, 1.0))
         try:
             others = identify_voices(audio[:, 1], sr, others, wav_path,
                                      live_names=live_names)
@@ -1891,6 +2105,8 @@ def import_media(src: Path, dest_dir: Path = RECORDINGS_DIR) -> Path:
             sys.exit(f"{src.name} has no audio track")
         resampler = av.AudioResampler(format="s16", layout="mono", rate=SAMPLE_RATE)
         part = out.with_name(out.name + ".part")
+        total_s = (container.duration / 1_000_000) if container.duration else 0.0
+        _Progress.set("Converting", 0.0, (0.0, 0.05))
         frames = 0
         with wave.open(str(part), "wb") as w:
             w.setnchannels(1)
@@ -1901,6 +2117,8 @@ def import_media(src: Path, dest_dir: Path = RECORDINGS_DIR) -> Path:
                     a = f.to_ndarray()
                     frames += a.shape[-1]
                     w.writeframes(a.tobytes())
+                if total_s:
+                    _Progress.update(frames / SAMPLE_RATE / total_s)
             for f in resampler.resample(None):
                 a = f.to_ndarray()
                 frames += a.shape[-1]
@@ -1911,6 +2129,13 @@ def import_media(src: Path, dest_dir: Path = RECORDINGS_DIR) -> Path:
     part.replace(out)
     st = src.stat()
     os.utime(out, (st.st_atime, st.st_mtime))
+    # The library lists an import by when you imported it (else a file from
+    # May sorted to the bottom and looked lost); the file's own date is kept.
+    write_text_atomic(_sidecar(out, IMPORT_SUFFIX), json.dumps({
+        "source": src.name,
+        "fileDate": datetime.fromtimestamp(st.st_mtime).isoformat(timespec="seconds"),
+        "imported": datetime.now().isoformat(timespec="seconds")}, indent=1))
+    _Progress.offset = 0.05                   # transcription: the remaining 5-100 %
     print(f"imported {out}  ({frames / SAMPLE_RATE:.0f} s)")   # not "saved …": that line is the recorder's protocol
     return out
 
@@ -1958,6 +2183,13 @@ def main():
     ap.add_argument("--no-voices", action="store_true",
                     help="don't recognize voices on the OTHERS channel (lines "
                          "stay plain 'OTHERS:' instead of 'OTHERS(Name):').")
+    ap.add_argument("--progress-file", metavar="PATH",
+                    help="keep a small JSON {stage, pct} up to date for a GUI "
+                         "(transcribe / import jobs).")
+    ap.add_argument("--echo-cancel", choices=ECHO_MODES, default="auto",
+                    help="remove the other side's voice that the mic picks up from "
+                         "speakers (no headset) from ME: auto = only when detected "
+                         "(default), on, off. The WAV always keeps the raw mic.")
     ap.add_argument("--emit-levels", action="store_true",
                     help="print '  @levels <rms...>' lines while recording, for "
                          "GUI level meters (echowrite_menubar.py).")
@@ -1983,6 +2215,8 @@ def main():
     if args.model is None:
         args.model = PARAKEET_MODEL if args.engine == "parakeet" else "large-v3-turbo"
 
+    if args.progress_file:
+        _Progress.path = Path(args.progress_file)
     if args.import_file:                      # decode first: a bad file fails before the model loads
         args.transcribe_only = str(import_media(Path(args.import_file)))
 
@@ -2003,7 +2237,7 @@ def main():
 
     if args.transcribe_only:
         transcript = transcribe(wav_path, model, engine=args.engine,
-                                voices=not args.no_voices)
+                                voices=not args.no_voices, echo=args.echo_cancel)
         tout = _sidecar(wav_path, ".transcript.txt")
         write_text_atomic(tout, transcript)
         print(f"\nwrote {tout}")
@@ -2079,7 +2313,7 @@ def _record_and_transcribe(args, cfg: dict, model, tap) -> None:
             live_model=live_model, live_engine=args.engine,
             auto_stop_s=auto_stop_s, emit_levels=args.emit_levels,
             live_interim=args.live_interim, notes=notes,
-            live_voices=live_voices,
+            live_voices=live_voices, echo=args.echo_cancel,
         )
     if audio.size == 0:
         print("no audio captured")
@@ -2117,7 +2351,8 @@ def _record_and_transcribe(args, cfg: dict, model, tap) -> None:
             for a, b, n in live_voices.named]}, indent=1))
     del audio                       # transcribe() reads the WAV back; don't hold it twice
     transcript = transcribe(wav_path, model, start_time=start_time,
-                            engine=args.engine, voices=not args.no_voices)
+                            engine=args.engine, voices=not args.no_voices,
+                            echo=args.echo_cancel)
     tout = _sidecar(wav_path, ".transcript.txt")
     write_text_atomic(tout, transcript)
     print(f"wrote {tout}")

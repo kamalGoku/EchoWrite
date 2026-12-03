@@ -143,6 +143,18 @@ class MainWindow:
                     _window.evaluate_js(js)
                 except Exception:  # noqa: BLE001
                     pass
+        if cmd == "importFiles":
+            # The file picker is modal: on the app thread it froze the whole app
+            # (tray, timers, other commands) and call_sync gave up after 60 s.
+            # Pick here, on this pywebview thread; the app thread only queues.
+            try:
+                app = sys.modules.get("__main__")          # echowrite_menubar runs as a script
+                if not hasattr(app, "choose_media_files"):
+                    import echowrite_menubar as app
+                cmd, args = "importPaths", {"paths": app.choose_media_files()}
+            except Exception as e:  # noqa: BLE001
+                print(f"file picker failed: {e!r}", file=sys.stderr)
+                cmd, args = "importPaths", {"paths": []}
         try:
             result, ok = shell.call_sync(self._handler, cmd, args), True
         except Exception as e:  # noqa: BLE001 — surface errors to the UI

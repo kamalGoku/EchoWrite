@@ -27,6 +27,7 @@ from echowrite_voices import LIVE_NAMES_SUFFIX, NEW_VOICE, SPEAKERS_SUFFIX, read
 
 LIBRARY_FILE = ".echowrite_library.json"   # inside recordings/: titles, etc.
 NOTES_SUFFIX = ".notes.txt"              # record_meeting.notes_path_for()
+IMPORT_SUFFIX = ".import.json"           # record_meeting.IMPORT_SUFFIX: an imported file
 
 _HEADER = re.compile(r"^# (\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)\s*$")
 _LINE = re.compile(
@@ -329,6 +330,15 @@ class Library:
             size += transcript.stat().st_size
 
         start = _meeting_start(wav.stem) if wav is not None else None
+        # Imported file: listed by when it was imported; its own date is shown too.
+        imported = None
+        import_path = wav.with_name(wav.stem + IMPORT_SUFFIX) if wav is not None else None
+        if import_path is not None and import_path.exists():
+            try:
+                imported = json.loads(import_path.read_text(encoding="utf-8"))
+                start = datetime.fromisoformat(imported["imported"])
+            except (OSError, ValueError, KeyError, TypeError):
+                imported = None
         if start is None and parsed and parsed["start"]:
             start = parsed["start"]
         if start is None:
@@ -403,7 +413,10 @@ class Library:
             # Other files of this recording not shown (renamed copy of the
             # transcript, older duplicates) — included when deleting.
             "extraPaths": [str(p) for p in related if p != transcript]
-                          + ([str(live_names)] if live_names and live_names.exists() else []),
+                          + ([str(live_names)] if live_names and live_names.exists() else [])
+                          + ([str(import_path)] if imported is not None else []),
+            "imported": ({"source": imported.get("source", ""), "fileDate": imported.get("fileDate")}
+                         if imported else None),
             "noteCount": note_count,
             "lineCount": len(parsed["lines"]) if parsed else 0,
             "words": words,

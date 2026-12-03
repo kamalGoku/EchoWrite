@@ -342,7 +342,9 @@ async function loadItems() {
 function statusChip(it) {
   if ((S.job && S.job.id === it.id) || (S.rec.status === "transcribing" && S.rec.stem === it.id)
       || (S.rec.background || []).includes(it.id)) {
-    return `<span class="chip accent"><span class="spinner" style="width:9px;height:9px;border-width:1.5px"></span>Transcribing…</span>`;
+    const p = (S.rec.progress || {})[it.id] || {};
+    const pct = typeof p.pct === "number" ? ` ${p.pct}%` : "…";
+    return `<span class="chip accent" data-prog="${esc(it.id)}" title="${esc(p.stage || "Transcribing")}"><span class="spinner" style="width:9px;height:9px;border-width:1.5px"></span>Transcribing${pct}</span>`;
   }
   if (it.transcriptPath) return `<span class="chip ok">${I.check}Transcript</span>`;
   if (it.audioPath) return `<span class="chip warn">Not transcribed</span>`;
@@ -350,6 +352,11 @@ function statusChip(it) {
 }
 
 function modeChip(it) {
+  if (it.imported) {
+    const fd = it.imported.fileDate ? new Date(it.imported.fileDate) : null;
+    const tip = `Imported from ${it.imported.source || "a file"}${fd ? ` (file dated ${fd.toLocaleDateString([], { day: "numeric", month: "short", year: "numeric" })})` : ""}`;
+    return `<span class="chip" title="${esc(tip)}">Imported</span>`;
+  }
   return { call: '<span class="chip">Call</span>', system: '<span class="chip">System audio</span>', transcript: '<span class="chip">Transcript only</span>' }[it.mode] || "";
 }
 
@@ -402,7 +409,9 @@ async function viewRecordings() {
       <button class="btn" id="import-btn" title="Transcribe an audio or video file (mp3, m4a, mp4, mov, webm…)">Import</button>
       <button class="btn" id="select-btn" data-sel="toggle" title="Select recordings to delete (${W("⌘", "Ctrl")}-click a row)">Select</button>
     </div>
+    <div id="jobstrip"></div>
     <div id="list"></div>`;
+  renderJobStrip();
   $("#import-btn", v)?.addEventListener("click", async () => {
     try {
       const n = await call("importFiles");
@@ -417,6 +426,35 @@ async function viewRecordings() {
   }, 160));
   if (S.query.trim() && !S.results) S.results = await call("search", { q: S.query });
   renderList();
+}
+
+// Import / transcription progress above the list: an import isn't in the
+// list until it's done, so without this nothing showed it was running.
+function renderJobStrip() {
+  const el = $("#jobstrip");
+  if (!el) return;
+  const rows = [];
+  const title = (id) => { const it = (S.items || []).find((x) => x.id === id); return it ? titleFor(it) : id; };
+  const j = S.job;
+  if (j && j.kind === "transcribe" && (j.what === "import" || j.id)) {
+    rows.push({ verb: j.what === "import" ? "Importing" : "Transcribing", name: j.what === "import" ? j.label : title(j.id),
+                stage: j.stage || (j.what === "import" ? "Starting" : "Loading the model"), pct: j.pct, queued: j.queued });
+  }
+  for (const id of S.rec.background || []) {
+    const p = (S.rec.progress || {})[id] || {};
+    rows.push({ verb: "Transcribing", name: title(id), stage: p.stage || "Loading the model", pct: p.pct });
+  }
+  el.innerHTML = rows.map((r) => {
+    const pct = typeof r.pct === "number" ? r.pct : null;
+    return `<div class="jobstrip">
+      <span class="spinner" style="width:12px;height:12px;border-width:2px"></span>
+      <div class="js-main">
+        <div class="js-line"><b>${r.verb}</b> ${esc(r.name || "")}
+          <span class="js-stage">· ${pct !== null ? `${pct}%` : ""} ${esc(r.stage.replace(/^Transcribing\s*/, "") || "…")}</span>
+          ${r.queued ? `<span class="js-q">+${r.queued} waiting</span>` : ""}</div>
+        <div class="js-bar ${pct === null ? "indet" : ""}"><i style="width:${pct === null ? 30 : pct}%"></i></div>
+      </div></div>`;
+  }).join("");
 }
 
 function renderList() {
@@ -517,6 +555,7 @@ async function viewDetail(id, find = "") {
           ${it.duration ? `<span>·</span><span>${fmtDur(it.duration)}</span>` : ""}
           ${it.words.total ? `<span>·</span><span>${fmtNum(it.words.total)} words</span>` : ""}
           ${it.noteCount ? `<span>·</span><span>${it.noteCount} note${it.noteCount === 1 ? "" : "s"}</span>` : ""}
+          ${it.imported ? `<span>·</span><span>from ${esc(it.imported.source || "a file")}${it.imported.fileDate ? `, dated ${esc(new Date(it.imported.fileDate).toLocaleDateString([], { day: "numeric", month: "short", year: "numeric" }))}` : ""}</span>` : ""}
           ${modeChip(it)} ${statusChip(it)}
         </div>
       </div>
@@ -1361,6 +1400,8 @@ function viewSettings(page = "settings") {
     <div class="section-sub">Changes apply to the next recording.</div>
     <div class="card rows">
       ${row("System audio only", `Record only what your ${HOST()} plays — no mic. For podcasts, lectures, webinars.`, sw("system_only", st.system_only))}
+      ${row("Speaker echo removal", "On speakers (no headset) your mic also hears the other side. EchoWrite removes their voice from your channel in the transcript and live preview; the recording keeps the raw mic.",
+        `<select data-setting="echo_cancel" style="min-width:150px">${[["auto", "Automatic"], ["on", "Always"], ["off", "Off"]].map(([v, l]) => `<option value="${v}" ${(st.echo_cancel || "auto") === v ? "selected" : ""}>${l}</option>`).join("")}</select>`)}
       ${row("Live transcript preview", "Types out a rough transcript while you record (Record view). The final transcript is made after you stop.", sw("live", st.live))}
       ${WIN() ? "" : row("Floating live window", "Also show the live transcript in a small window that stays on top of other apps during calls.", sw("float_live_window", st.float_live_window))}
       ${WIN() ? "" : row("Detect calls", "When Zoom, Teams, FaceTime, Slack, Webex or a browser call starts using your microphone, EchoWrite offers to record it (reads only which app holds the mic, never its audio).", sw("detect_meetings", st.detect_meetings !== false))}
@@ -1654,6 +1695,13 @@ on("rec", (p) => {
   const prev = S.rec.status;
   S.rec = p.rec;
   S.job = p.job;
+  renderJobStrip();
+  for (const el of document.querySelectorAll("[data-prog]")) {     // the % on "Transcribing" chips
+    const pr = (S.rec.progress || {})[el.dataset.prog];
+    if (!pr) continue;
+    el.title = pr.stage || "Transcribing";
+    el.lastChild.textContent = `Transcribing${typeof pr.pct === "number" ? ` ${pr.pct}%` : "…"}`;
+  }
   if (prev === "idle" && p.rec.status !== "idle") { S.live = []; S.notes = []; S.lastSound = [Date.now(), Date.now()]; }
   const changed = prev !== p.rec.status;
   renderRecControl();

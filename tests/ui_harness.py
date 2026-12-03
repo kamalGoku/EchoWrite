@@ -228,6 +228,9 @@ def main() -> int:
                 elif kind == "press":                   # press:#selector=Enter
                     sel, _, key = arg.partition("=")
                     page.press(sel, key)
+                elif kind == "event":                   # event:rec={"rec":…,"job":…} — a pushed event
+                    ev, _, payload = arg.partition("=")
+                    page.evaluate("([n, p]) => window.echowrite._event(n, JSON.parse(p))", [ev, payload])
                 settle()
             page.screenshot(path=str(out / f"{name}.png"))
             snaps[name] = page.evaluate("""() => ({

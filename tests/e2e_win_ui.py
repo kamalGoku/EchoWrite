@@ -215,7 +215,13 @@ def main() -> int:
               new MutationObserver((ms) => ms.forEach((m) => m.addedNodes.forEach((n) => {
                 if (n.classList && n.classList.contains('err')) window.__errToasts.push(n.textContent); })))
               .observe(document.querySelector('#toasts'), {childList: true}); }""")
-            page.wait_for_function("() => typeof S !== 'undefined' && !!S.config", timeout=30000)   # config arrives after the first paint
+            try:
+                page.wait_for_function("() => typeof S !== 'undefined' && !!S.config", timeout=30000)   # config arrives after the first paint
+            except Exception:
+                console.flush()
+                print("page errors:", errors[:20], flush=True)
+                diagnose(out, console_path, browser)
+                raise
             check("platform is windows", page.evaluate("S.config.platform") == "windows")
 
             def shot(name: str) -> None:

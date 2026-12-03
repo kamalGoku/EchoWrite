@@ -18,6 +18,7 @@ import os
 import plistlib
 import queue
 import re
+import tempfile
 import shutil
 import subprocess
 import sys
@@ -198,6 +199,7 @@ DEFAULT_SETTINGS = {
     "auto_record_meetings": False, # …or start (and stop after the call) by itself
     "open_window_on_launch": True,
     "voices": True,          # recognize voices on OTHERS (needs the voice model)
+    "echo_cancel": "auto",   # remove the other side's voice the mic hears from speakers: auto | on | off
     # Local dictation (hold fn) — echowrite_dictate.py subprocess
     "dictation": False,
     "dictation_mic": None,   # None = macOS default input
@@ -265,6 +267,36 @@ def _screen_locked() -> bool:
         return locked
     except Exception:  # noqa: BLE001
         return False
+
+
+JOB_PROGRESS = Path(tempfile.gettempdir()) / "echowrite_job_progress.json"
+
+
+def _read_progress(path) -> dict:
+    """{stage, pct} from a CLI --progress-file ({"stage": "", "pct": None} if none yet)."""
+    out = {"stage": "", "pct": None}
+    if path is None:
+        return out
+    try:
+        d = json.loads(Path(path).read_text())
+        out.update({k: d[k] for k in ("stage", "pct") if k in d})
+    except (OSError, ValueError, TypeError):
+        pass
+    return out
+
+
+def _last_imported_stem() -> str | None:
+    """The recording id of the last `imported <wav>  (…s)` line the import job
+    wrote to the log (record_meeting.import_media)."""
+    try:
+        with open(LOG_PATH, "rb") as f:
+            f.seek(0, 2)
+            f.seek(max(0, f.tell() - 200_000))
+            tail = f.read().decode("utf-8", "replace")
+    except OSError:
+        return None
+    hits = re.findall(r"^imported (.+?\.wav)  \(", tail, re.M)
+    return Path(hits[-1]).stem if hits else None
 
 
 MEETING_POLL_S = 3.0      # how often to look at who holds the microphone
@@ -1282,6 +1314,10 @@ class EchoWriteApp(rumps.App):
 
         elif key == "auto_stop_minutes":
             s[key] = max(0, min(240, int(value)))
+        elif key == "echo_cancel":
+            if value not in ("auto", "on", "off"):
+                raise ValueError("echo cancellation: auto, on or off")
+            s[key] = value
         elif key == "open_at_login":
             self._set_login_item(bool(value))
         else:
@@ -1447,6 +1483,10 @@ class EchoWriteApp(rumps.App):
             args += ["--auto-stop-minutes", str(auto_stop)]
         if not self.settings["voices"]:
             args.append("--no-voices")
+        args += ["--echo-cancel", self.settings.get("echo_cancel", "auto")]
+        # The recorder transcribes by itself after "saved"; one file per process.
+        self._rec_progress = Path(tempfile.gettempdir()) / f"echowrite_rec_{os.getpid()}_{time.time_ns()}.json"
+        args += ["--progress-file", str(self._rec_progress)]
 
         # Close any leftover window from the previous recording so we get a
         # fresh transcript pane per session.
@@ -1655,7 +1695,9 @@ class EchoWriteApp(rumps.App):
             pass
         self.background.append({"proc": proc, "stem": stem, "reader": self.reader_thread,
                                 "log": self.log_handle, "events": self.events,
-                                "since": datetime.now()})
+                                "since": datetime.now(),
+                                "progress": getattr(self, "_rec_progress", None)})
+        self._rec_progress = None
         self.reader_thread = None
         self.log_handle = None
         self.events = queue.Queue()
@@ -1673,6 +1715,8 @@ class EchoWriteApp(rumps.App):
             if rc is None:
                 continue
             self.background.remove(entry)
+            if entry.get("progress") is not None:
+                entry["progress"].unlink(missing_ok=True)
             if entry["reader"] is not None:
                 entry["reader"].join(timeout=1.0)
             if entry["log"] is not None:
@@ -1710,14 +1754,26 @@ class EchoWriteApp(rumps.App):
             "elapsed": self._elapsed(),
             "stem": self.rec_stem,
             "background": [e["stem"] for e in self.background],   # still transcribing
+            "progress": self._progress_map(),                      # {stem: {stage, pct}}
             "noteCount": len(self.rec_notes),
             **self.rec_opts,
         }
 
+    def _progress_map(self) -> dict:
+        out = {e["stem"]: _read_progress(e.get("progress")) for e in self.background}
+        if self.job is not None and self.job.get("id") and self.job["kind"] == "transcribe":
+            out[self.job["id"]] = _read_progress(JOB_PROGRESS)
+        return out
+
     def _job_state(self):
         if self.job is None:
             return None
-        return {"id": self.job.get("id"), "kind": self.job["kind"]}
+        st = {"id": self.job.get("id"), "kind": self.job["kind"], "what": self.job.get("what"),
+              "label": self.job.get("label") or "", "queued": len(self._imports),
+              "stage": "", "pct": None}
+        if self.job["kind"] == "transcribe":
+            st.update(_read_progress(JOB_PROGRESS))
+        return st
 
     def _push_rec(self) -> None:
         if self.main_window is not None:
@@ -1740,6 +1796,11 @@ class EchoWriteApp(rumps.App):
         self._poll_job()
         self._poll_background()
 
+        if self.proc is None and (self.job is not None or self.background) and self._window_visible():
+            now = time.monotonic()
+            if now - getattr(self, "_progress_pushed", 0.0) >= 0.5:   # the % on screen
+                self._progress_pushed = now
+                self._push_rec()
         if self.proc is None:
             # Nothing recording. Keep the timer running only while there's
             # a window, a background job, or a background transcription.
@@ -1808,9 +1869,12 @@ class EchoWriteApp(rumps.App):
     # ---------- background jobs ----------
 
     def _start_job(self, kind: str, args: list[str], rec_id: str | None = None,
-                   env: dict | None = None, what: str | None = None) -> None:
+                   env: dict | None = None, what: str | None = None, label: str = "") -> None:
         if self.job is not None:
             raise RuntimeError("Another transcription or download is already running")
+        if kind == "transcribe":                     # the app shows its stage and %
+            JOB_PROGRESS.unlink(missing_ok=True)
+            args = [*args, "--progress-file", str(JOB_PROGRESS)]
         # Popen dups the fd for the child; close ours right away.
         with open(LOG_PATH, "ab") as log:
             proc = subprocess.Popen(
@@ -1818,7 +1882,7 @@ class EchoWriteApp(rumps.App):
                 cwd=str(HERE), **_spawn_kwargs(),
                 env=env if env is not None else _child_env(),
             )
-        self.job = {"kind": kind, "proc": proc, "id": rec_id, "what": what}
+        self.job = {"kind": kind, "proc": proc, "id": rec_id, "what": what, "label": label}
         self.timer.start()
         self._push_rec()
 
@@ -1835,8 +1899,13 @@ class EchoWriteApp(rumps.App):
             return
         if job["kind"] == "transcribe":
             self.rebuild_history_menu()
+            opened = None
             if job.get("what") == "import":
                 if rc == 0:
+                    # An import is dated like the file (often months ago), so it
+                    # sorts far down the list and looked like nothing happened:
+                    # open it instead.
+                    opened = _last_imported_stem()
                     self._notify("Imported and transcribed", getattr(self, "jobs_label", ""), kind="ok")
                 else:
                     self._notify("Import failed", f"{getattr(self, 'jobs_label', '')} — see {LOG_PATH}")
@@ -1847,6 +1916,9 @@ class EchoWriteApp(rumps.App):
                 self._notify("Transcription failed", f"See {LOG_PATH}")
             self.library.scan()
             self._push("library", {})
+            if opened and self.library.get(opened) and not self._imports:
+                self.show_window()
+                self._push("navigate", {"view": "detail", "id": opened})
         else:
             label = {"voice": "Voice model", "enhance": "Enhance model"}.get(job["what"], "Model")
             if rc == 0:
@@ -1997,6 +2069,7 @@ class EchoWriteApp(rumps.App):
                 "--engine", engine, "--model", model]
         if not self.settings["voices"]:
             args.append("--no-voices")
+        args += ["--echo-cancel", self.settings.get("echo_cancel", "auto")]
         self._start_job("transcribe", args, rec_id=rec_id)
 
     def _next_import(self) -> None:
@@ -2012,7 +2085,8 @@ class EchoWriteApp(rumps.App):
             return
         path = self._imports.pop(0)
         self._start_job("transcribe", [str(PYTHON), str(RECORD_SCRIPT), "--import", path,
-                                       "--engine", engine, "--model", model, "--no-voices"], what="import")
+                                       "--engine", engine, "--model", model, "--no-voices"], what="import",
+                        label=Path(path).name)
         self.jobs_label = Path(path).name
         self._notify("Importing", Path(path).name + (f" (+{len(self._imports)} more)" if self._imports else ""))
         self._push_rec()
@@ -2275,8 +2349,8 @@ class EchoWriteApp(rumps.App):
             return None
         if cmd == "transcribe":
             return self._transcribe(args["id"])
-        if cmd == "importFiles":
-            paths = choose_media_files()
+        if cmd in ("importFiles", "importPaths"):
+            paths = choose_media_files() if cmd == "importFiles" else [str(x) for x in args.get("paths") or []]
             if paths:
                 self._imports += paths
                 self._next_import()
