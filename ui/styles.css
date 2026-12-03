@@ -664,6 +664,47 @@ mark { background: rgba(255, 200, 0, .35); color: inherit; border-radius: 3px; p
 .toast.err svg { color: var(--rec); }
 @keyframes toastin { from { transform: translateY(8px) scale(.98); } to { transform: none; } }
 
+/* ---------- upload / import status pill ---------- */
+/* Fixed, horizontally centered, at the bottom of the content area. Fades in/out
+   (opacity + a small rise) over 250 ms. */
+.upload-pill-host {
+  position: fixed; left: 50%; bottom: 24px;
+  transform: translateX(-50%) translateY(8px);
+  z-index: 55; pointer-events: none; opacity: 0;
+  transition: opacity 250ms ease, transform 250ms ease;
+}
+.upload-pill-host.show { opacity: 1; transform: translateX(-50%) translateY(0); pointer-events: auto; }
+.upload-pill {
+  position: relative; overflow: hidden;
+  display: inline-flex; align-items: center; gap: 9px;
+  min-height: 44px; box-sizing: border-box;
+  background: color-mix(in srgb, var(--panel) 92%, transparent);
+  backdrop-filter: blur(16px);
+  border: 1px solid var(--line-strong);
+  box-shadow: var(--shadow);
+  border-radius: 999px; padding: 12px 20px;
+  font-size: 13.5px; font-weight: 500; color: var(--text);
+  max-width: 360px;
+}
+.upload-pill .lbl { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.upload-pill svg { width: 16px; height: 16px; flex: none; }
+.upload-pill-host.ok .upload-pill svg { color: var(--ok); }
+.upload-pill-host.ok .upload-pill { border-color: color-mix(in srgb, var(--ok) 40%, var(--line-strong)); }
+.upload-pill-host.err .upload-pill svg { color: var(--rec); }
+.upload-pill-host.err .upload-pill { border-color: color-mix(in srgb, var(--rec) 45%, var(--line-strong)); }
+/* Slim progress bar hugging the bottom edge of the pill; its width transitions
+   each tick, so progress animates smoothly. */
+.upload-pill .ubar { position: absolute; left: 0; right: 0; bottom: 0; height: 3px; background: transparent; }
+.upload-pill .ubar > i { display: block; height: 100%; width: 0; background: var(--accent); border-radius: 0 3px 3px 0; transition: width 220ms ease; }
+.pill-retry {
+  pointer-events: auto; border: none; cursor: pointer;
+  background: var(--rec); color: #fff;
+  font: inherit; font-weight: 600; font-size: 12px;
+  padding: 3px 11px; border-radius: 999px; margin-left: 3px;
+  transition: filter 150ms ease;
+}
+.pill-retry:hover { filter: brightness(1.08); }
+
 .modal-back {
   position: fixed; inset: 0; background: rgba(10, 14, 24, .32); z-index: 60;
   display: grid; place-items: center; animation: fadein .15s ease;

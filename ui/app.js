@@ -181,6 +181,108 @@ function toast(text, kind = "ok") {
   setTimeout(() => el.remove(), 3000);
 }
 
+// ---------- upload / import status pill ----------
+// A Fluent-style status pill, centered at the bottom, that belongs to the
+// Recordings page ONLY — its host div is mounted by viewRecordings(), so it
+// simply doesn't exist on Record / Stats / Settings / etc. Driven by the Python
+// "import" events (processing / done / failed).
+//
+// Visibility is page-scoped, but the PROGRESS STATE is not: it lives here in
+// `uploadState` and the simulation timer keeps advancing even while the pill is
+// off-screen, so returning to Recordings shows the current progress. The Python
+// import job itself is wholly independent of this — navigating away never stops
+// it; we only mount/unmount the visual.
+//
+// Import has no real byte-progress (local transcode + on-device transcription,
+// not a network upload), so the percentage is SIMULATED: it climbs smoothly
+// through staged speeds and HOLDS below 100% until the real job reports
+// completion, so 100% always means "actually done" (and never jumps 0 → 100).
+const UPLOAD_STEPS = [     // [ceiling %, +% per 200 ms tick] — climb slows near the top
+  [25, 2.4],   // upload
+  [40, 1.5],   // validation
+  [70, 1.1],   // media processing
+  [95, 0.6],   // transcript preparation
+  [99, 0.15],  // finalizing — creeps while the real job finishes
+];
+let uploadState = { phase: "idle", pct: 0, path: "" };  // survives navigation
+let uploadSimTimer = null;
+let uploadHideTimer = null;
+
+const uploadPillHost = () => document.querySelector("#upload-pill");  // exists only on Recordings
+const uploadLabel = (pct) =>
+  pct < 50 ? `Uploading recording… ${Math.round(pct)}%`
+           : `Preparing transcript… ${Math.round(pct)}%`;
+
+function stopUploadSim() { if (uploadSimTimer) clearInterval(uploadSimTimer); uploadSimTimer = null; }
+
+function startUploadSim() {
+  if (uploadSimTimer) return;             // already climbing (queued + started events)
+  uploadState = { phase: "processing", pct: 0, path: "" };
+  paintUploadPill();
+  uploadSimTimer = setInterval(() => {
+    const seg = UPLOAD_STEPS.find(([ceil]) => uploadState.pct < ceil);
+    if (seg) uploadState.pct = Math.min(uploadState.pct + seg[1], seg[0]);
+    updateUploadPct();                    // advances state even when off-page (no-op paint)
+  }, 200);
+}
+
+function finishUploadPill(ok, path = "") {
+  stopUploadSim();
+  if (ok) {
+    uploadState.phase = "done"; uploadState.pct = 100;
+    updateUploadPct();                                  // fill the bar to 100% if visible
+    setTimeout(() => { paintUploadPill(); scheduleUploadHide(); }, 260);  // then the success check
+  } else {
+    uploadState = { phase: "failed", pct: uploadState.pct, path };
+    paintUploadPill();
+  }
+}
+
+function scheduleUploadHide() {            // keep success ~3 s, then fade and clear state
+  clearTimeout(uploadHideTimer);
+  uploadHideTimer = setTimeout(() => {
+    uploadState = { phase: "idle", pct: 0, path: "" };
+    const host = uploadPillHost();
+    if (host) { host.classList.remove("show"); setTimeout(paintUploadPill, 320); }
+  }, 3000);
+}
+
+// Cheap live update of the processing pill — only when it's mounted (Recordings).
+function updateUploadPct() {
+  const host = uploadPillHost();
+  if (!host) return;
+  const lbl = host.querySelector(".lbl");
+  if (lbl) lbl.textContent = uploadLabel(uploadState.pct);
+  const bar = host.querySelector(".ubar > i");
+  if (bar) bar.style.width = `${uploadState.pct}%`;
+}
+
+// Full (re)build from the current state. A no-op when the host isn't mounted,
+// which is exactly how the pill stays hidden off the Recordings page. Called on
+// every state change AND whenever Recordings (re)mounts, so progress is restored.
+function paintUploadPill() {
+  const host = uploadPillHost();
+  if (!host) return;
+  const st = uploadState;
+  if (st.phase === "idle") { host.className = "upload-pill-host"; host.innerHTML = ""; return; }
+  let cls = "processing", body = "";
+  if (st.phase === "processing") {
+    body = `<span class="spinner"></span><span class="lbl"></span><span class="ubar"><i></i></span>`;
+  } else if (st.phase === "done") {
+    cls = "ok";
+    body = `${I.checkCircle}<span class="lbl">Recording ready for transcription</span>`;
+  } else { // failed
+    cls = "err";
+    const retry = st.path ? `<button class="pill-retry" data-upload-retry type="button">Retry</button>` : "";
+    body = `${I.alert}<span class="lbl">Import failed</span>${retry}`;
+  }
+  host.className = `upload-pill-host show ${cls}`;
+  host.innerHTML = `<div class="upload-pill" role="status" aria-live="polite">${body}</div>`;
+  if (st.phase === "processing") updateUploadPct();   // set label + bar to current pct
+  host.querySelector("[data-upload-retry]")
+    ?.addEventListener("click", () => { call("retryImport").catch(() => {}); });
+}
+
 function confirmModal({ title, body, list = [], ok = "OK", danger = false }) {
   return new Promise((resolve) => {
     const root = $("#modal-root");
@@ -402,12 +504,13 @@ async function viewRecordings() {
       <button class="btn" id="import-btn" title="Transcribe an audio or video file (mp3, m4a, mp4, mov, webm…)">Import</button>
       <button class="btn" id="select-btn" data-sel="toggle" title="Select recordings to delete (${W("⌘", "Ctrl")}-click a row)">Select</button>
     </div>
-    <div id="list"></div>`;
+    <div id="list"></div>
+    <div class="upload-pill-host" id="upload-pill"></div>`;
   $("#import-btn", v)?.addEventListener("click", async () => {
-    try {
-      const n = await call("importFiles");
-      if (n) toast(n === 1 ? "Importing 1 file — it appears here when it's ready" : `Importing ${n} files, one after another`);
-    } catch (e) { toast(String(e.message || e), "err"); }
+    // Progress now shows in the persistent upload pill (see the "import" event
+    // handler), driven by the Python import job — no transient toast here.
+    try { await call("importFiles"); }
+    catch (e) { toast(String(e.message || e), "err"); }
   });
   const q = $("#q");
   q.addEventListener("input", debounce(async () => {
@@ -417,6 +520,7 @@ async function viewRecordings() {
   }, 160));
   if (S.query.trim() && !S.results) S.results = await call("search", { q: S.query });
   renderList();
+  paintUploadPill();   // restore the import pill (if a job is in flight) on every entry
 }
 
 function renderList() {
@@ -1664,6 +1768,11 @@ on("rec", (p) => {
   }
   const bt = $("#big-timer");
   if (bt) bt.textContent = fmtTs(p.rec.elapsed);
+});
+
+on("import", (p) => {
+  if (p.state === "processing") startUploadSim();
+  else finishUploadPill(p.state === "done", p.path);
 });
 
 on("levels", (lv) => {

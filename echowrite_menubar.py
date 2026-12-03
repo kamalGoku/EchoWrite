@@ -777,6 +777,8 @@ class EchoWriteApp(rumps.App):
         self.levels = [0.0, 0.0]
         self.job: dict | None = None   # background --transcribe-only / model download
         self._imports: list[str] = []  # files waiting for an import job (one job at a time)
+        self._import_src = ""          # source path of the running import (for the status pill)
+        self._failed_import = ""       # last failed import, offered for Retry in the pill
 
         self.settings = load_settings()
         cfg = read_config()
@@ -1836,10 +1838,18 @@ class EchoWriteApp(rumps.App):
         if job["kind"] == "transcribe":
             self.rebuild_history_menu()
             if job.get("what") == "import":
+                label = getattr(self, "jobs_label", "")
                 if rc == 0:
-                    self._notify("Imported and transcribed", getattr(self, "jobs_label", ""), kind="ok")
+                    self._banner("Imported and transcribed", label)
+                    # If more files are queued, _next_import() (below) pushes the
+                    # next "processing" state; only show the final check here.
+                    if not self._imports:
+                        self._push("import", {"state": "done", "label": label})
                 else:
-                    self._notify("Import failed", f"{getattr(self, 'jobs_label', '')} — see {LOG_PATH}")
+                    self._banner("Import failed", f"{label} — see {LOG_PATH}")
+                    self._failed_import = getattr(self, "_import_src", "")
+                    self._push("import", {"state": "failed", "label": label,
+                                          "path": self._failed_import})
             elif rc == 0:
                 self._notify("Transcript ready", self._new_voices_hint(job["id"]),
                              kind="ok")
@@ -2009,12 +2019,20 @@ class EchoWriteApp(rumps.App):
         if entry and not model_cached(entry["repo"]):
             self._imports.clear()
             self._notify("Import paused", f"{entry['label']} isn't downloaded yet — download it in Settings")
+            self._push("import", {"state": "failed",
+                                  "label": f"{entry['label']} isn't downloaded — open Settings",
+                                  "path": ""})
             return
         path = self._imports.pop(0)
         self._start_job("transcribe", [str(PYTHON), str(RECORD_SCRIPT), "--import", path,
                                        "--engine", engine, "--model", model, "--no-voices"], what="import")
         self.jobs_label = Path(path).name
-        self._notify("Importing", Path(path).name + (f" (+{len(self._imports)} more)" if self._imports else ""))
+        self._import_src = path            # kept so a failed import can be retried
+        # OS banner for when the window is closed; the in-window status is the
+        # upload pill, fed by the "import" event (not a transient toast).
+        self._banner("Importing", Path(path).name + (f" (+{len(self._imports)} more)" if self._imports else ""))
+        self._push("import", {"state": "processing", "label": Path(path).name,
+                              "queued": len(self._imports)})
         self._push_rec()
 
     def _download_model(self) -> None:
@@ -2279,8 +2297,23 @@ class EchoWriteApp(rumps.App):
             paths = choose_media_files()
             if paths:
                 self._imports += paths
+                # Show the pill right away, even if this import waits behind
+                # another job; _next_import() refines the label/count when it
+                # actually starts.
+                self._push("import", {"state": "processing",
+                                      "label": Path(paths[0]).name,
+                                      "queued": len(self._imports) - 1})
                 self._next_import()
             return len(paths)
+        if cmd == "retryImport":
+            path = getattr(self, "_failed_import", "")
+            if path:
+                self._failed_import = ""
+                self._imports.append(path)
+                self._push("import", {"state": "processing",
+                                      "label": Path(path).name, "queued": 0})
+                self._next_import()
+            return None
         if cmd == "downloadModel":
             return self._download_model()
         if cmd == "downloadVoiceModel":
