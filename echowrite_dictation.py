@@ -296,29 +296,43 @@ class DictationPill:
     W_LISTEN, W_LOCKED, W_BUSY = 116.0, 134.0, 80.0
 
     def __init__(self) -> None:
-        from AppKit import NSBackingStoreBuffered, NSColor, NSMakeRect, NSPanel
-        style = (1 << 7)                             # NSWindowStyleMaskNonactivatingPanel (borderless)
-        self.panel = NSPanel.alloc().initWithContentRect_styleMask_backing_defer_(
-            NSMakeRect(0, 0, self.WIDTH, self.HEIGHT), style, NSBackingStoreBuffered, False)
-        self.panel.setLevel_(101)                    # above full-screen apps (pop-up menu level)
-        self.panel.setOpaque_(False)
-        self.panel.setBackgroundColor_(NSColor.clearColor())
-        self.panel.setHasShadow_(False)              # the view draws its own soft shadow
-        self.panel.setIgnoresMouseEvents_(True)
-        self.panel.setHidesOnDeactivate_(False)
-        self.panel.setSharingType_(0)                # NSWindowSharingNone: not in screen shares
-        # all Spaces | stationary | ignores cycle | full-screen auxiliary
-        self.panel.setCollectionBehavior_((1 << 0) | (1 << 4) | (1 << 6) | (1 << 8))
+        from AppKit import NSMakeRect
         self.view = _pill_view_class().alloc().initWithFrame_(
             NSMakeRect(0, 0, self.WIDTH, self.HEIGHT)).setup()
         self.view.on_hidden = self._hidden
-        self.panel.setContentView_(self.view)
+        self.panel, self._policy = None, None
+        self._make_panel()
         self.timer = None
         self.state = "idle"
         self._gen = 0
         self._flash_until = 0.0
 
     # -- window plumbing --
+    def _make_panel(self) -> None:
+        """(Re)create the floating panel. Done again whenever the app's
+        activation policy changed since: the main window flips the app between
+        Regular and Accessory, and a panel made under the old policy stopped
+        showing over other apps' full-screen windows until EchoWrite restarted."""
+        from AppKit import NSApp, NSBackingStoreBuffered, NSColor, NSMakeRect, NSPanel
+        if self.panel is not None:
+            self.panel.setContentView_(None)
+            self.panel.orderOut_(None)
+        style = (1 << 7)                             # NSWindowStyleMaskNonactivatingPanel (borderless)
+        panel = NSPanel.alloc().initWithContentRect_styleMask_backing_defer_(
+            NSMakeRect(0, 0, self.WIDTH, self.HEIGHT), style, NSBackingStoreBuffered, False)
+        panel.setLevel_(101)                         # above full-screen apps (pop-up menu level)
+        panel.setOpaque_(False)
+        panel.setBackgroundColor_(NSColor.clearColor())
+        panel.setHasShadow_(False)                   # the view draws its own soft shadow
+        panel.setIgnoresMouseEvents_(True)
+        panel.setHidesOnDeactivate_(False)
+        panel.setReleasedWhenClosed_(False)
+        panel.setSharingType_(0)                     # NSWindowSharingNone: not in screen shares
+        # all Spaces | stationary | ignores cycle | full-screen auxiliary
+        panel.setCollectionBehavior_((1 << 0) | (1 << 4) | (1 << 6) | (1 << 8))
+        panel.setContentView_(self.view)
+        self.panel, self._policy = panel, NSApp.activationPolicy()
+
     def _place(self) -> None:
         from AppKit import NSEvent, NSScreen
         mouse = NSEvent.mouseLocation()
@@ -348,6 +362,9 @@ class DictationPill:
         v = self.view
         appearing = not self.panel.isVisible() or v.alpha_target == 0.0
         if not self.panel.isVisible():
+            from AppKit import NSApp
+            if NSApp.activationPolicy() != self._policy:
+                self._make_panel()
             self._place()
             v.cur_w, v.scale = width * 0.6, 0.86       # grow in
             self.panel.orderFrontRegardless()
