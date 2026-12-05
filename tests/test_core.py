@@ -47,8 +47,9 @@ print(f"platform: {sys.platform} | default engine: {rm.DEFAULT_ENGINE}")
 start = datetime(2026, 11, 13, 10, 0, 0)
 check("timestamp < 1h", rm._fmt_stamp(start, 75) == "10:01:15 / 01:15", rm._fmt_stamp(start, 75))
 check("timestamp > 1h", rm._fmt_stamp(start, 3725) == "11:02:05 / 1:02:05", rm._fmt_stamp(start, 3725))
-check("platform engine", rm.DEFAULT_ENGINE == ("parakeet" if (sys.platform == "darwin" and
-                                                               __import__("platform").machine() == "arm64") else "whisper"))
+check("platform engine (Parakeet on MLX or with its ONNX model, else Whisper)",
+      rm.DEFAULT_ENGINE == ("parakeet" if (rm.MLX_PARAKEET or rm.parakeet_onnx_available()) else "whisper"),
+      rm.DEFAULT_ENGINE)
 check("system sentinels", rm.is_system_sentinel("macOS system audio") and rm.is_system_sentinel("Windows system audio")
       and not rm.is_system_sentinel("USB Audio Device")
       and rm.NATIVE_SYSTEM_NAME == ("Windows system audio" if sys.platform == "win32" else "macOS system audio"))

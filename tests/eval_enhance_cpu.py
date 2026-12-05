@@ -68,42 +68,28 @@ def ok(out: str, must, mustnot) -> bool:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("model")
-    ap.add_argument("--threads", type=int, default=max(1, min(8, (os.cpu_count() or 4))))
+    ap.add_argument("--threads", type=int, default=0, help="0 = the app's choice (_cpu_threads)")
     ap.add_argument("--json", default=None)
+    ap.add_argument("--min-targeted", type=int, default=0, help="exit 1 below this many targeted cases right")
+    ap.add_argument("--min-safety", type=int, default=0, help="exit 1 below this many safety cases right")
+    ap.add_argument("--max-median-ms", type=int, default=0, help="exit 1 if the median Enhance time is above this")
     a = ap.parse_args()
-    from llama_cpp import Llama
-
     terms = d.enhance_terms(DICT)
-    sys_msg = d.ENHANCE_SYSTEM + (f"\nSpell these exactly as written: {', '.join(terms)}." if terms else "")
-    base = [{"role": "system", "content": sys_msg}]
-    for x, y in d.ENHANCE_SHOTS:
-        base += [{"role": "user", "content": f"<dictation>{x}</dictation>"}, {"role": "assistant", "content": y}]
-
     t = time.perf_counter()
-    llm = Llama(model_path=a.model, n_ctx=2048, n_threads=a.threads, n_batch=512, verbose=False)
-    load_s = time.perf_counter() - t
-
-    def line(text: str) -> str:
-        r = llm.create_chat_completion(base + [{"role": "user", "content": f"<dictation>{text}</dictation>"}],
-                                       temperature=0.0, max_tokens=int(len(text.split()) * 2.2) + 24)
-        return r["choices"][0]["message"]["content"] or ""
-
-    t = time.perf_counter()
-    line("hello there how are you")              # warm-up: prefills the fixed instructions once
-    warm_s = time.perf_counter() - t
+    enh = d.CpuEnhancer(a.model, terms=terms, threads=a.threads or None)   # the production class
+    load_s = time.perf_counter() - t               # load + warm-up (prefills the fixed instructions)
+    warm_s = 0.0
 
     def pipeline(raw: str):
+        """What echowrite_dictate does with a dictation (rules, then Enhance)."""
         text, _ = d.clean_text(raw, DICT)
-        slots: list = []
-        draft, _ = d.clean_text(raw, DICT, placeholders=slots)
-        t0 = time.perf_counter()
         if len(text.split()) < d.ENHANCE_MIN_WORDS:
             return text, text, 0.0
-        outs = []
-        for ln in draft.split("\n"):
-            outs.append(ln if len(ln.split()) < d.ENHANCE_MIN_WORDS else d.enhance_guard(line(ln), ln))
-        better = d.restore_placeholders("\n".join(outs), slots)
-        return text, (better or text), (time.perf_counter() - t0) * 1000
+        t0 = time.perf_counter()
+        slots: list = []
+        draft, _ = d.clean_text(raw, DICT, placeholders=slots)
+        better = d.restore_placeholders(enh.enhance(draft, terms), slots)
+        return text, ((better or "").strip() or text), (time.perf_counter() - t0) * 1000
 
     rows, lat = [], []
     for i, (src, must, mustnot, safety) in enumerate(CASES):
@@ -117,7 +103,7 @@ def main() -> int:
     rules_only = sum(r["rules_ok"] for r in rows)
     summary = {
         "model": Path(a.model).name, "size_mb": round(os.path.getsize(a.model) / 1e6),
-        "threads": a.threads, "load_s": round(load_s, 1), "warmup_s": round(warm_s, 1),
+        "threads": a.threads or d._cpu_threads(), "load_s": round(load_s, 1), "warmup_s": round(warm_s, 1),
         "targeted": f"{targeted}/{len(rows)}", "safety": f"{safe}/{sum(r['safety'] for r in rows)}",
         "llm_fixes": f"{llm_fix}/{len(NEEDS_LLM)}", "rules_only_targeted": f"{rules_only}/{len(rows)}",
         "latency_ms_median": round(st.median(lat)), "latency_ms_p90": round(sorted(lat)[int(0.9 * (len(lat) - 1))]),
@@ -130,7 +116,15 @@ def main() -> int:
     if a.json:
         Path(a.json).write_text(json.dumps({"summary": summary, "rows": rows}, indent=1, ensure_ascii=False),
                                 encoding="utf-8")
-    return 0
+    bad = []
+    if targeted < a.min_targeted:
+        bad.append(f"targeted {targeted} < {a.min_targeted}")
+    if safe < a.min_safety:
+        bad.append(f"safety {safe} < {a.min_safety}")
+    if a.max_median_ms and summary["latency_ms_median"] > a.max_median_ms:
+        bad.append(f"median {summary['latency_ms_median']} ms > {a.max_median_ms} ms")
+    print("FAIL " + "; ".join(bad) if bad else "PASS Enhance (CPU) quality, safety and speed")
+    return 1 if bad else 0
 
 
 if __name__ == "__main__":

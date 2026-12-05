@@ -33,15 +33,26 @@ class _Api:
         return None
 
 
+_create_lock = threading.Lock()
+
+
 def _create_window(ui_dir: Path | None = None) -> None:
+    """Create the one window. Both the main thread (run_main_loop) and the app
+    thread (MainWindow, opened on launch) may get here first; without the lock
+    both did, and two WebView2 pages ran — the UI's bridge answered the other
+    one, so the visible window never got its config (seen in CI, 2026-12-04)."""
     global _window
-    import webview
-    ui = ui_dir or Path(__file__).resolve().parent / "ui"
-    _window = webview.create_window(
-        "EchoWrite", url=(ui / "index.html").as_uri(), js_api=_Api(),
-        width=1180, height=780, min_size=(920, 600), hidden=True, text_select=True)
-    _window.events.closing += _on_closing
-    _window.events.shown += _on_shown
+    with _create_lock:
+        if _window is not None:
+            return
+        import webview
+        ui = ui_dir or Path(__file__).resolve().parent / "ui"
+        w = webview.create_window(
+            "EchoWrite", url=(ui / "index.html").as_uri(), js_api=_Api(),
+            width=1180, height=780, min_size=(920, 600), hidden=True, text_select=True)
+        w.events.closing += _on_closing
+        w.events.shown += _on_shown
+        _window = w
     _created.set()
 
 
@@ -165,3 +176,85 @@ class MainWindow:
         except (TypeError, ValueError) as e:
             payload, ok = json.dumps(f"internal error: {e}"), False
         self._eval(f"window.echowrite&&echowrite._reply({json.dumps(mid)},{json.dumps(ok)},{payload})")
+
+
+# ---------------------------------------------------------------------------
+# Floating live transcript (the Mac's LiveTranscriptWindow): a small window
+# that stays on top of other apps during a call. Same interface for the
+# controller: q.put((label, text, name)), drain(), pending(), type_step(),
+# closed, close(). Lines are typed out by the page itself (no Python timer).
+# ---------------------------------------------------------------------------
+
+_LIVE_HTML = """<!doctype html><html><head><meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<style>
+ html,body{margin:0;height:100%;background:#16171b;color:#e8e8ea;font:13px/1.5 Consolas,'Cascadia Mono',monospace}
+ #t{padding:10px 12px;height:calc(100% - 20px);overflow-y:auto;white-space:pre-wrap;word-wrap:break-word}
+ .ME{color:#5b9dff;font-weight:600}.OTHERS{color:#f0a04b;font-weight:600}.muted{color:#8a8b93}
+</style></head><body><div id="t"><span class="muted">Listening… lines appear as people speak.</span></div>
+<script>
+ const t = document.getElementById('t'); let q = [], typing = false, first = true;
+ window.addLine = (label, name, text) => { q.push([label, name, text]); if (!typing) step(); };
+ function step() {
+   if (!q.length) { typing = false; return; }
+   typing = true;
+   if (first) { t.textContent = ''; first = false; }
+   const [label, name, text] = q.shift();
+   const lab = document.createElement('span'); lab.className = label; lab.textContent = (name || label) + ': ';
+   const body = document.createElement('span'); t.append(lab, body, '\\n');
+   let i = 0; const per = Math.max(1, Math.ceil(text.length / 40));
+   (function type() {
+     body.textContent = text.slice(0, i += per); t.scrollTop = t.scrollHeight;
+     if (i < text.length) requestAnimationFrame(type); else step();
+   })();
+ }
+</script></body></html>"""
+
+
+class LiveWindow:
+    def __init__(self) -> None:
+        import queue as _queue
+        import webview
+        self.q: "_queue.Queue" = _queue.Queue()
+        self._closed = False
+        self._loaded = threading.Event()
+        self._win = webview.create_window("EchoWrite — live transcript", html=_LIVE_HTML, width=440, height=320,
+                                          min_size=(280, 160), on_top=True, focus=False)
+        self._win.events.loaded += self._loaded.set
+        self._win.events.closed += self._on_closed
+
+    def _on_closed(self) -> None:
+        self._closed = True
+
+    @property
+    def closed(self) -> bool:
+        return self._closed
+
+    def drain(self) -> None:
+        if self._closed or not self._loaded.is_set():
+            return                            # lines wait in q until the page is up
+        import queue as _queue
+        while True:
+            try:
+                label, line, name = self.q.get_nowait()
+            except _queue.Empty:
+                break
+            try:
+                self._win.evaluate_js(f"addLine({json.dumps(label)},{json.dumps(name or '')},{json.dumps(line)})")
+            except Exception:  # noqa: BLE001 — the window may be closing
+                pass
+
+    def pending(self) -> bool:
+        return False                          # the page types the lines itself
+
+    def type_step(self) -> bool:
+        return False
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self._win.destroy()
+        except Exception:  # noqa: BLE001
+            pass

@@ -66,6 +66,10 @@ ONNX_PARAKEET_URL = ("https://github.com/k2-fsa/sherpa-onnx/releases/download/as
                      "sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8.tar.bz2")
 ENHANCE_MODEL = "mlx-community/Qwen2.5-7B-Instruct-4bit"   # opt-in LLM cleanup ("Enhance")
 ENHANCE_MODEL_LEGACY = "mlx-community/Llama-3.2-3B-Instruct-4bit"   # used until the new one is downloaded
+# Enhance without MLX (Windows): Qwen2.5 1.5B Instruct, Q4_K_M GGUF (~1 GB, Apache-2.0)
+# on llama.cpp. 2026-11-13 CPU eval (tests/eval_enhance_cpu.py): 19/20 targeted,
+# 10/10 safety — same as the 3B models; 0.5B / 1B were unsafe.
+ENHANCE_CPU_MODEL = ("Qwen/Qwen2.5-1.5B-Instruct-GGUF", "qwen2.5-1.5b-instruct-q4_k_m.gguf")
 ASR_RATE = 16000
 
 # Gesture timing. A press shorter than HOLD_S is a tap; taps count as a
@@ -1045,6 +1049,52 @@ class Enhancer:
         return " ".join(out)
 
 
+def enhance_cpu_model_path() -> str | None:
+    """The downloaded GGUF for CpuEnhancer (HF cache), or None. Never downloads."""
+    try:
+        from huggingface_hub import hf_hub_download
+        return hf_hub_download(*ENHANCE_CPU_MODEL, local_files_only=True)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _cpu_threads() -> int:
+    """llama.cpp is fastest on physical cores: half the logical ones when
+    hyper-threaded (an i5-1135G7 has 8 logical = 4 cores), at most 8."""
+    n = os.cpu_count() or 4
+    return max(1, min(8, n if n <= 4 else n // 2))
+
+
+class CpuEnhancer(Enhancer):
+    """Enhance without MLX (Windows): the same prompt, examples, guard and
+    long-line handling as the Mac's Enhancer — only the model runs elsewhere:
+    Qwen2.5 1.5B (GGUF) on llama.cpp, CPU. llama.cpp reuses the KV cache for
+    the prefix shared with the previous call (the fixed instructions), so each
+    dictation pays only for its own words."""
+
+    def __init__(self, model_path: str, terms: list[str] | None = None, threads: int | None = None) -> None:
+        from llama_cpp import Llama
+        self.llm = Llama(model_path=model_path, n_ctx=2048, n_threads=threads or _cpu_threads(),
+                         n_batch=512, verbose=False)
+        self.shots = ENHANCE_SHOTS
+        self._terms: list[str] = list(terms or [])
+        self.line("hello there how are you", self._terms)   # warm up + prefill with your terms
+
+    def line(self, text: str, terms: list[str]) -> str:
+        self._terms = list(terms)
+        r = self.llm.create_chat_completion(self._messages(text, terms), temperature=0.0,
+                                            max_tokens=int(len(text.split()) * 2.2) + 24)
+        return r["choices"][0]["message"]["content"] or ""
+
+    def wake(self) -> None:
+        """One token over the cached instructions: brings the model's pages
+        back into memory after idle so the next dictation isn't slow."""
+        try:
+            self.llm.create_chat_completion(self._messages("ok", self._terms), temperature=0.0, max_tokens=1)
+        except Exception:  # noqa: BLE001
+            pass
+
+
 def enhance_terms(dictionary: dict) -> list[str]:
     """Spellings the model should keep: your words and what your replacements produce."""
     seen, terms = set(), []
@@ -1455,8 +1505,132 @@ if IS_MAC:
                 _cf.CFRelease(app)
         except Exception:  # noqa: BLE001
             pass
+elif IS_WINDOWS:
+    # Windows: UI Automation (the counterpart of the Mac's AX API). Same rules:
+    # only the focused element, ≤ CONTEXT_CHARS each side, never a password
+    # field, read at paste time, never stored or logged.
+    _UIA = None
+
+    def _uia():
+        """(UIAutomationClient module, IUIAutomation), made once on this thread."""
+        global _UIA
+        if _UIA is None:
+            import comtypes
+            import comtypes.client
+            try:
+                comtypes.CoInitialize()
+            except OSError:
+                pass                            # already initialised on this thread
+            comtypes.client.GetModule("UIAutomationCore.dll")
+            from comtypes.gen import UIAutomationClient as U
+            uia = comtypes.client.CreateObject(U.CUIAutomation, interface=U.IUIAutomation)
+            try:                                # a hung app mustn't hold up the paste
+                u2 = uia.QueryInterface(U.IUIAutomation2)
+                u2.ConnectionTimeout, u2.TransactionTimeout = 500, 250
+            except Exception:  # noqa: BLE001 — Windows 7: no IUIAutomation2
+                pass
+            _UIA = (U, uia)
+        return _UIA
+
+    _UIA_TEXT, _UIA_TEXT2 = 10014, 10024        # UIA_TextPatternId, UIA_TextPattern2Id
+    _EP_START, _EP_END, _UNIT_CHAR = 0, 1, 0     # TextPatternRangeEndpoint_*, TextUnit_Character
+
+    def _nl(s: str) -> str:
+        return (s or "").replace("\r\n", "\n").replace("\r", "\n")
+
+    def _caret_range(U, el):
+        """The selection (or the empty range at the caret) in the focused element."""
+        pat = el.GetCurrentPattern(_UIA_TEXT)
+        if pat:
+            tp = pat.QueryInterface(U.IUIAutomationTextPattern)
+            sels = tp.GetSelection()
+            if sels and sels.Length > 0:
+                return sels.GetElement(0)
+        pat = el.GetCurrentPattern(_UIA_TEXT2)
+        if pat:
+            got = pat.QueryInterface(U.IUIAutomationTextPattern2).GetCaretRange()
+            for x in (got if isinstance(got, tuple) else (got,)):
+                if hasattr(x, "GetText"):
+                    return x
+        return None
+
+    class _GUITHREADINFO(ctypes.Structure):
+        _fields_ = [("cbSize", ctypes.c_uint32), ("flags", ctypes.c_uint32),
+                    ("hwndActive", ctypes.c_void_p), ("hwndFocus", ctypes.c_void_p),
+                    ("hwndCapture", ctypes.c_void_p), ("hwndMenuOwner", ctypes.c_void_p),
+                    ("hwndMoveSize", ctypes.c_void_p), ("hwndCaret", ctypes.c_void_p),
+                    ("rcCaret", ctypes.c_long * 4)]
+
+    def _edit_control_context() -> tuple[str, str, str] | None:
+        """Classic Win32 Edit boxes (old Notepad, many dialogs) don't give UI
+        Automation a TextPattern: ask the control itself (WM_GETTEXT +
+        EM_GETSEL, both with a timeout). Never an ES_PASSWORD box."""
+        u = ctypes.windll.user32
+        gti = _GUITHREADINFO(cbSize=ctypes.sizeof(_GUITHREADINFO))
+        if not u.GetGUIThreadInfo(0, ctypes.byref(gti)) or not gti.hwndFocus:
+            return None
+        h = ctypes.c_void_p(gti.hwndFocus)
+        cls = ctypes.create_unicode_buffer(64)
+        u.GetClassNameW(h, cls, 64)
+        if cls.value.lower() != "edit":
+            return None
+        if u.GetWindowLongW(h, -16) & 0x20:       # GWL_STYLE & ES_PASSWORD
+            return None
+        res = ctypes.c_size_t()
+        send = u.SendMessageTimeoutW
+        send.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_size_t, ctypes.c_void_p,
+                         ctypes.c_uint, ctypes.c_uint, ctypes.POINTER(ctypes.c_size_t)]
+        if not send(h, 0x000E, 0, None, 0x2, 200, ctypes.byref(res)):     # WM_GETTEXTLENGTH
+            return None
+        n = int(res.value)
+        if n > 200_000:                           # a huge document: not worth it
+            return None
+        buf = ctypes.create_unicode_buffer(n + 1)
+        if not send(h, 0x000D, n + 1, ctypes.cast(buf, ctypes.c_void_p), 0x2, 200, ctypes.byref(res)):   # WM_GETTEXT
+            return None
+        if not send(h, 0x00B0, 0, None, 0x2, 200, ctypes.byref(res)):     # EM_GETSEL -> LOWORD start, HIWORD end
+            return None
+        a, b = int(res.value) & 0xFFFF, (int(res.value) >> 16) & 0xFFFF
+        text = buf.value
+        if b < a or b > len(text) or (len(text) > 0xFFFF and b == 0xFFFF):
+            return None                           # past 65535 chars EM_GETSEL can't say
+        return (_nl(text[:a])[-CONTEXT_CHARS:], _nl(text[a:b])[:CONTEXT_CHARS], _nl(text[b:])[:CONTEXT_CHARS])
+
+    def text_around_cursor() -> tuple[str, str, str] | None:
+        """(before, selected, after) in the focused text field, ≤ CONTEXT_CHARS
+        each side; None for password fields, non-text elements, or apps that
+        don't expose their text (UI Automation, else a classic Edit box)."""
+        try:
+            U, uia = _uia()
+            el = uia.GetFocusedElement()
+            if not el or el.CurrentIsPassword:
+                return None                     # a password field: never read
+            sel = _caret_range(U, el)
+            if sel is None:
+                return _edit_control_context()
+            before = sel.Clone()
+            before.MoveEndpointByRange(_EP_END, sel, _EP_START)
+            before.MoveEndpointByUnit(_EP_START, _UNIT_CHAR, -CONTEXT_CHARS)
+            after = sel.Clone()
+            after.MoveEndpointByRange(_EP_START, sel, _EP_END)
+            after.MoveEndpointByUnit(_EP_END, _UNIT_CHAR, CONTEXT_CHARS)
+            return (_nl(before.GetText(-1))[-CONTEXT_CHARS:], _nl(sel.GetText(CONTEXT_CHARS)),
+                    _nl(after.GetText(-1))[:CONTEXT_CHARS])
+        except Exception:  # noqa: BLE001 — context is a nicety, never a reason to fail a dictation
+            return None
+
+    def warm_context() -> None:
+        """At key press: build the UI Automation client and touch the focused
+        element (its type only, no text), so the read at paste time is quick."""
+        try:
+            _U, uia = _uia()
+            el = uia.GetFocusedElement()
+            if el:
+                el.CurrentControlType
+        except Exception:  # noqa: BLE001
+            pass
 else:
-    def text_around_cursor():           # Windows: UI Automation not wired up yet
+    def text_around_cursor():
         return None
 
     def warm_context() -> None:
@@ -1541,6 +1715,19 @@ def keep_responsive() -> None:
     ~1.5x slower than measured. Declare latency-critical, user-initiated work
     for the process's lifetime and run the main thread at interactive QoS."""
     global _ACTIVITY
+    if IS_WINDOWS:
+        # Windows' equivalent of App Nap: EcoQoS / power throttling slows a
+        # background process with no window. Opt out (execution speed).
+        try:
+            class _PPTS(ctypes.Structure):
+                _fields_ = [("Version", ctypes.c_ulong), ("ControlMask", ctypes.c_ulong), ("StateMask", ctypes.c_ulong)]
+            st = _PPTS(1, 0x1, 0x0)            # PROCESS_POWER_THROTTLING_EXECUTION_SPEED: off
+            k32 = ctypes.WinDLL("kernel32")
+            k32.SetProcessInformation(k32.GetCurrentProcess(), 4,   # ProcessPowerThrottling
+                                      ctypes.byref(st), ctypes.sizeof(st))
+        except Exception:  # noqa: BLE001
+            pass
+        return
     if not IS_MAC:
         return
     try:
@@ -1780,7 +1967,7 @@ def to_16k(x: np.ndarray, rate: int) -> np.ndarray:
 
 
 class NoMute:
-    """Muting output while dictating isn't implemented on Windows yet."""
+    """No output muting (a platform without it)."""
 
     def mute(self) -> None:
         pass
@@ -1795,7 +1982,12 @@ class OutputMute:
 
     def __init__(self) -> None:
         from concurrent.futures import ThreadPoolExecutor
-        self._pool = ThreadPoolExecutor(max_workers=1)
+        init = None
+        if IS_WINDOWS:                      # the worker talks COM (IAudioEndpointVolume)
+            def init():
+                import comtypes
+                comtypes.CoInitialize()
+        self._pool = ThreadPoolExecutor(max_workers=1, initializer=init)
         self._we_muted = None               # Future[bool]: did we mute it?
 
     @staticmethod
@@ -1803,11 +1995,22 @@ class OutputMute:
         return subprocess.run(["/usr/bin/osascript", "-e", script], capture_output=True,
                               text=True, timeout=3).stdout.strip()
 
+    def _is_muted(self) -> bool:
+        if IS_WINDOWS:
+            return _win.output_muted()
+        return self._osa("output muted of (get volume settings)") == "true"
+
+    def _set_muted(self, muted: bool) -> None:
+        if IS_WINDOWS:
+            _win.set_output_muted(muted)
+        else:
+            self._osa(f"set volume output muted {'true' if muted else 'false'}")
+
     def _mute(self) -> bool:
         try:
-            if self._osa("output muted of (get volume settings)") == "true":
+            if self._is_muted():
                 return False                # already muted by the user: leave it alone
-            self._osa("set volume output muted true")
+            self._set_muted(True)
             return True
         except Exception:  # noqa: BLE001
             return False
@@ -1815,7 +2018,7 @@ class OutputMute:
     def _unmute(self, fut) -> None:
         try:
             if fut.result():
-                self._osa("set volume output muted false")
+                self._set_muted(False)
         except Exception:  # noqa: BLE001
             pass
 
@@ -1847,7 +2050,7 @@ class Dictation:
         mlx_ok = IS_MAC and __import__("platform").machine() == "arm64"
         self.engine = getattr(args, "engine", None) or ("mlx" if mlx_ok else "onnx")
         self.last_text = ""
-        self.muter = OutputMute() if IS_MAC else NoMute()
+        self.muter = OutputMute() if (IS_MAC or IS_WINDOWS) else NoMute()
         self.announced = True               # start sound + "listening" sent for this capture
         self.quit = threading.Event()
         self.pending_restore = None         # (due, fn): put the user's clipboard back
@@ -2172,7 +2375,15 @@ class Dictation:
         if self.quit.is_set():
             return 0
         if self.args.enhance and self.engine != "mlx":
-            emit("hint Enhance isn't available on this computer yet — dictating without it")
+            path = (self.args.enhance_model if str(self.args.enhance_model).lower().endswith(".gguf")
+                    and Path(self.args.enhance_model).exists() else enhance_cpu_model_path())
+            if path is None:
+                emit("hint The Enhance model isn't downloaded yet — dictating without it")
+            else:
+                try:
+                    self.enhancer = CpuEnhancer(path, terms=enhance_terms(load_dictionary()))
+                except Exception as e:  # noqa: BLE001
+                    emit(f"hint Enhance unavailable ({str(e)[:80]}) — dictating without it")
         elif self.args.enhance:
             try:
                 self.enhancer = Enhancer(self.args.enhance_model, terms=enhance_terms(load_dictionary()))
@@ -2372,7 +2583,8 @@ def main() -> None:
     ap.add_argument("--no-word-hints", dest="word_hints", action="store_false",
                     help="don't use your dictionary words to steer the speech model")
     ap.add_argument("--enhance-model", default=ENHANCE_MODEL,
-                    help="MLX model for --enhance (the app passes the older one until the new one is downloaded)")
+                    help="MLX model for --enhance (the app passes the older one until the new one is downloaded); "
+                         "without MLX, a .gguf path (default: the downloaded ENHANCE_CPU_MODEL)")
     ap.add_argument("--no-stats", dest="stats", action="store_false",
                     help="don't log per-dictation numbers for the Stats view")
     args = ap.parse_args()

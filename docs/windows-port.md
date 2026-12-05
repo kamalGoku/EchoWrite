@@ -8,7 +8,7 @@ a platform check, and macOS behaviour must not change.
 | 1 | Meeting recorder, command line: mic + what the PC plays (WASAPI loopback via `soundcard`, no driver), Whisper transcription, `install.ps1`, CI on Windows | **done** — CI green; verified on a real Windows PC 2026-11-13 (ME + OTHERS transcripts) |
 | 2 | Dictation daemon: hotkey, record, transcribe, paste (command line; no pill yet) | **done** — CI green; verified on a real Windows PC 2026-11-13 (Right Ctrl → text in Notepad) |
 | 3a | Tray app (pystray) + the existing window UI (`ui/`, pywebview/WebView2) on the same app controller (`echowrite_shell_win` stands in for rumps) | **built** — CI builds the controller and runs end-to-end dictation through the tray app (tests/e2e_win_dictation.py); recording verified on the PC, dictation fix waiting for the PC test |
-| 3b | Recording pill, toast notifications, global hotkeys, Start-menu entry | planned |
+| 3b | Recording pill, toast notifications, global hotkeys (Ctrl+Alt+Shift + R/P/M/N), Start-menu entry, floating live transcript, call detection + auto-record, text around the cursor (UI Automation), mute while dictating (pycaw), tray badge | **built** — CI covers the live window, the text around the cursor (a real Notepad) and Parakeet meetings |
 | 4 | Installer: `install.cmd` / `install.ps1` set up the venv + models, add Start-menu and desktop shortcuts, start the tray app, close a running one first, `-Uninstall`; autostart = Settings → Open at login. A frozen PyInstaller bundle (no Python checkout) | **installer done** (CI-tested); bundle not planned unless needed |
 
 ## macOS → Windows mapping
@@ -16,8 +16,8 @@ a platform check, and macOS behaviour must not change.
 | Part | macOS | Windows |
 |---|---|---|
 | Other side's audio | Core Audio process tap (`SystemAudioTap`) | WASAPI loopback of the default speakers (`WindowsLoopbackStream`, `soundcard`) — same "mic is the clock" gap padding |
-| Speech-to-text | Parakeet TDT v2 on MLX | dictation: **the same Parakeet as int8 ONNX via sherpa-onnx** (identical text on real dictations, ~120 ms for 3 s on 4 CPU threads; `--engine onnx`); meetings: faster-whisper for now |
-| Enhance (LLM) | Qwen2.5 7B on mlx-lm | llama.cpp (`llama-cpp-python`, GGUF Q4) — same prompt/guard, re-run the eval |
+| Speech-to-text | Parakeet TDT v2 on MLX | dictation: **the same Parakeet as int8 ONNX via sherpa-onnx** (identical text on real dictations, ~120 ms for 3 s on 4 CPU threads; `--engine onnx`); meetings: the same ONNX Parakeet by default (cut at pauses with Silero VAD, ≤ 30 s pieces; closer to the Mac's transcripts than Whisper and ~10× faster), faster-whisper as the alternative |
+| Enhance (LLM) | Qwen2.5 7B on mlx-lm | Qwen2.5 1.5B Instruct Q4_K_M on llama.cpp (`llama-cpp-python` CPU wheel, pinned by URL + hash) — same prompt/guard; CI runs `tests/eval_enhance_cpu.py` (19/20 targeted, 10/10 safety) |
 | Dictation key listener | CGEventTap (`KeyTap`) | `SetWindowsHookEx(WH_KEYBOARD_LL)` via ctypes on its own thread; fn is invisible on Windows too — default Right Ctrl / Right Alt; same `Shortcut` / `Gestures` logic (pure Python, reuse) |
 | Paste | NSPasteboard + ⌘V | Win32 clipboard (save/restore all formats; skip restoring "ExcludeClipboardContentFromMonitorProcessing") + `SendInput` Ctrl+V |
 | Recording pill | AppKit non-activating panel | layered, click-through, topmost window (`WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE`), excluded from capture with `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` |

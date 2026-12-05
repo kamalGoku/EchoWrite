@@ -362,6 +362,45 @@ def open_path(path: str) -> None:
 _RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 
 
+def _endpoint_volume():
+    """IAudioEndpointVolume of the default output device (pycaw / comtypes).
+    Call from a thread that has initialised COM (comtypes.CoInitialize)."""
+    from pycaw.pycaw import AudioUtilities
+    dev = AudioUtilities.GetSpeakers()
+    ev = getattr(dev, "EndpointVolume", None)            # pycaw >= 2024: a wrapper object
+    if ev is not None:
+        return ev
+    from ctypes import POINTER, cast
+    from comtypes import CLSCTX_ALL
+    from pycaw.pycaw import IAudioEndpointVolume
+    return cast(dev.Activate(IAudioEndpointVolume._iid_, CLSCTX_ALL, None), POINTER(IAudioEndpointVolume))
+
+
+def output_muted() -> bool:
+    return bool(_endpoint_volume().GetMute())
+
+
+def set_output_muted(muted: bool) -> None:
+    _endpoint_volume().SetMute(1 if muted else 0, None)
+
+
+def screen_locked() -> bool:
+    """Is the workstation locked? The input desktop can't be switched to then
+    (the lock screen owns it)."""
+    try:
+        u = ctypes.windll.user32
+        u.OpenInputDesktop.restype = ctypes.c_void_p
+        h = u.OpenInputDesktop(0, False, 0x0100)          # DESKTOP_SWITCHDESKTOP
+        if not h:
+            return True
+        try:
+            return not u.SwitchDesktop(ctypes.c_void_p(h))
+        finally:
+            u.CloseDesktop(ctypes.c_void_p(h))
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def login_item_enabled() -> bool:
     import winreg
     try:

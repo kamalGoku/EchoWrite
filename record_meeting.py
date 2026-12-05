@@ -490,8 +490,118 @@ class _LiveVoices:
                 print(f"  ~# {other} {name}", flush=True)
 
 
+# Parakeet without MLX (Windows, Intel Macs): the same Parakeet TDT v2 as int8
+# ONNX on sherpa-onnx — the model dictation already uses (install.ps1 /
+# install.sh download it; = echowrite_dictate.ONNX_MODEL_DIR). 2026-12-05.
+PARAKEET_ONNX_DIR = (Path.home() / ".cache" / "echowrite" / "models"
+                     / "sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8")
+ONNX_CHUNK_MAX_S = 30.0       # decode at most this much at once, cut at a pause (VAD)
+ONNX_CHUNK_GAP_S = 2.0        # a pause this long always starts a new piece
+
+
+def parakeet_onnx_available() -> bool:
+    return (PARAKEET_ONNX_DIR / "encoder.int8.onnx").exists()
+
+
+class _OnnxParakeet:
+    """Parakeet on sherpa-onnx (CPU). There is no library chunker as on MLX:
+    long audio is cut at pauses (Silero VAD, as the Whisper path) into pieces
+    of ≤ ONNX_CHUNK_MAX_S, decoded in batches, and sentences are rebuilt from
+    the token timestamps with the same rules as the MLX SentenceConfig
+    (silence gap, max duration, terminal punctuation)."""
+
+    onnx = True
+
+    def __init__(self) -> None:
+        import sherpa_onnx
+        d = PARAKEET_ONNX_DIR
+        n = os.cpu_count() or 4
+        self.rec = sherpa_onnx.OfflineRecognizer.from_transducer(
+            encoder=str(d / "encoder.int8.onnx"), decoder=str(d / "decoder.int8.onnx"),
+            joiner=str(d / "joiner.int8.onnx"), tokens=str(d / "tokens.txt"),
+            num_threads=max(1, min(8, n if n <= 4 else n // 2)), model_type="nemo_transducer")
+
+    def text(self, x16: np.ndarray) -> str:
+        s = self.rec.create_stream()
+        s.accept_waveform(WHISPER_RATE, x16)
+        self.rec.decode_stream(s)
+        return (s.result.text or "").strip()
+
+    @staticmethod
+    def _pieces(audio16: np.ndarray) -> list[tuple[int, int]]:
+        r = WHISPER_RATE
+        wins = get_speech_timestamps(audio16, vad_options=VadOptions(min_silence_duration_ms=300, speech_pad_ms=200))
+        out: list[list[int]] = []
+        for w in wins:
+            a, b = int(w["start"]), int(w["end"])
+            while b - a > ONNX_CHUNK_MAX_S * r:              # one long stretch of speech: hard cut
+                out.append([a, a + int(ONNX_CHUNK_MAX_S * r)])
+                a += int(ONNX_CHUNK_MAX_S * r)
+            if out and a - out[-1][1] < ONNX_CHUNK_GAP_S * r and b - out[-1][0] <= ONNX_CHUNK_MAX_S * r:
+                out[-1][1] = b
+            else:
+                out.append([a, b])
+        return [(a, b) for a, b in out if b - a >= int(0.2 * r)]
+
+    def segments(self, audio16: np.ndarray, label: str):
+        pieces = self._pieces(audio16)
+        batch = 8
+        for i in range(0, len(pieces), batch):
+            _Progress.update(i / max(1, len(pieces)))
+            group = pieces[i:i + batch]
+            streams = []
+            for a, b in group:
+                s = self.rec.create_stream()
+                s.accept_waveform(WHISPER_RATE, audio16[a:b])
+                streams.append(s)
+            self.rec.decode_streams(streams)
+            for (a, _b), s in zip(group, streams):
+                yield from self._sentences(s.result, a / WHISPER_RATE, label)
+
+    @staticmethod
+    def _sentences(res, offset: float, label: str):
+        toks, times = list(res.tokens), list(res.timestamps)
+        cur: list[str] = []
+        start = last = 0.0
+
+        def flush():
+            text = "".join(cur).replace("\u2581", " ").strip()
+            cur.clear()
+            return (start, last + 0.3, label, text) if text else None
+
+        for tok, t in zip(toks, times):
+            t = offset + float(t)
+            word_start = tok.startswith((" ", "\u2581"))
+            if cur and word_start and (t - last > PARAKEET_SENTENCE_SILENCE_GAP_S
+                                       or t - start > PARAKEET_SENTENCE_MAX_DURATION_S):
+                seg = flush()
+                if seg:
+                    yield seg
+            if not cur:
+                start = t
+            cur.append(tok)
+            last = t
+            if tok.rstrip().endswith((".", "?", "!")):
+                seg = flush()
+                if seg:
+                    yield seg
+        seg = flush()
+        if seg:
+            yield seg
+
+
 def _parakeet_live_transcriber(model):
     """48 kHz mono float32 -> text, for the live preview."""
+    if getattr(model, "onnx", False):
+        def transcribe_onnx(x: np.ndarray) -> str:
+            if len(x) < SAMPLE_RATE // 4:
+                return ""
+            try:
+                return model.text(_resample_to_whisper(x))
+            except Exception as e:  # noqa: BLE001 — preview only, never fatal
+                print(f"  (live skipped: {e})", file=sys.stderr)
+                return ""
+        return transcribe_onnx
     mx, _, get_logmel, _, _ = _import_parakeet()
 
     def transcribe(x: np.ndarray) -> str:
@@ -588,7 +698,10 @@ def list_devices() -> list[dict]:
 IS_MAC = sys.platform == "darwin"
 IS_WINDOWS = sys.platform == "win32"
 # The default engine needs MLX (Apple Silicon); elsewhere Whisper (CPU).
-DEFAULT_ENGINE = "parakeet" if (IS_MAC and platform.machine() == "arm64") else "whisper"
+MLX_PARAKEET = IS_MAC and platform.machine() == "arm64"
+# Parakeet everywhere it can run: MLX on Apple Silicon, else ONNX (its model is
+# what dictation downloads); Whisper otherwise.
+DEFAULT_ENGINE = "parakeet" if (MLX_PARAKEET or (PARAKEET_ONNX_DIR / "encoder.int8.onnx").exists()) else "whisper"
 
 # Windows: what the PC plays, via WASAPI loopback (the `soundcard` package) —
 # no virtual driver, like the macOS tap. Same config sentinel idea.
@@ -1623,7 +1736,11 @@ def _parakeet_chan_segments(channel: np.ndarray, sr: int, label: str, model):
     """Parakeet-MLX path. The model produces well-aligned sentence-level
     timestamps over the whole channel in one pass — no per-window VAD needed.
     For long channels (>PARAKEET_CHUNK_THRESHOLD_S), route through the library's
-    chunked transcribe() to avoid Metal buffer OOM on a single full-length mel."""
+    chunked transcribe() to avoid Metal buffer OOM on a single full-length mel.
+    Without MLX (model is an _OnnxParakeet): see that class."""
+    if getattr(model, "onnx", False):
+        yield from model.segments(_resample_to_whisper(channel, sr), label)
+        return
     mx, _, get_logmel, _, _ = _import_parakeet()
     audio16 = _resample_to_whisper(channel, sr)
     duration_s = len(audio16) / WHISPER_RATE
@@ -2183,6 +2300,8 @@ def main():
     ap.add_argument("--no-voices", action="store_true",
                     help="don't recognize voices on the OTHERS channel (lines "
                          "stay plain 'OTHERS:' instead of 'OTHERS(Name):').")
+    ap.add_argument("--parakeet-onnx", action="store_true",
+                    help="use the ONNX Parakeet (the Windows engine) even with MLX — for testing")
     ap.add_argument("--progress-file", metavar="PATH",
                     help="keep a small JSON {stage, pct} up to date for a GUI "
                          "(transcribe / import jobs).")
@@ -2194,8 +2313,9 @@ def main():
                     help="print '  @levels <rms...>' lines while recording, for "
                          "GUI level meters (echowrite_menubar.py).")
     args = ap.parse_args()
-    if args.engine == "parakeet" and DEFAULT_ENGINE != "parakeet":
-        print("Parakeet needs a Mac with Apple Silicon (MLX) — using Whisper instead.", file=sys.stderr)
+    if args.engine == "parakeet" and not MLX_PARAKEET and not parakeet_onnx_available():
+        print("Parakeet needs Apple Silicon (MLX) or its ONNX model (install.ps1 downloads it) — "
+              "using Whisper instead.", file=sys.stderr)
         args.engine = "whisper"
 
     if IS_WINDOWS:
@@ -2227,7 +2347,10 @@ def main():
         if not wav_path.exists():
             sys.exit(f"not found: {wav_path}")
 
-    if args.engine == "parakeet":
+    if args.engine == "parakeet" and (not MLX_PARAKEET or args.parakeet_onnx):
+        print("loading parakeet tdt v2 (onnx int8, cpu)...")
+        model = _OnnxParakeet()
+    elif args.engine == "parakeet":
         print(f"loading parakeet {args.model} (mlx, apple silicon)...")
         _, from_pretrained, _, _, _ = _import_parakeet()
         model = from_pretrained(args.model)

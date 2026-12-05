@@ -24,6 +24,7 @@ if sys.platform != "win32":
 
 import echowrite_shell_win as shell        # noqa: E402
 import echowrite_menubar as mb             # noqa: E402
+import echowrite_win as winplat            # noqa: E402
 
 ok = True
 
@@ -37,8 +38,8 @@ def check(name, cond, detail=""):
 app = mb.EchoWriteApp()
 app._launch_timer.stop()                   # don't open the window in CI
 check("controller builds on the Windows shell", isinstance(app, shell.App))
-check("defaults: Whisper engine, Right Ctrl shortcut",
-      app.settings["engine"] == "whisper" and app._shortcuts()[0]["label"] == "Right Ctrl",
+check("defaults: Parakeet (ONNX) for meetings, Right Ctrl shortcut",
+      app.settings["engine"] == "parakeet" and app._shortcuts()[0]["label"] == "Right Ctrl",
       f"{app.settings['engine']} / {app._shortcuts()}")
 check("system audio = Windows loopback", mb.SYSTEM_TAP_NAME == "Windows system audio")
 
@@ -46,16 +47,50 @@ cfg = shell.call_sync(app.handle_ui, "ready", {})
 check("UI 'ready' answers on the app thread", "config" in cfg and "rec" in cfg,
       f"devices: {len(cfg['config']['devices']['mic'])} mics")
 check("UI config is JSON-serialisable", bool(json.dumps(cfg)))
-check("no Parakeet-MLX models offered", "parakeet" not in cfg["config"]["models"])
+pk = cfg["config"]["models"].get("parakeet") or []
+check("Parakeet offered as the ONNX build (no MLX v3 model)", len(pk) == 1 and pk[0]["cached"], str(pk)[:160])
 items = shell.call_sync(app.handle_ui, "list", {})
 check("library lists recordings", isinstance(items, list), f"{len(items)} items")
 stats = shell.call_sync(app.handle_ui, "dictationStats", {})
 check("dictation stats", isinstance(stats, dict))
+# Enhance on Windows = llama.cpp (installed by requirements.txt); not switched on
+# here (that would start the ~1 GB model download) — ci.yml evaluates it separately.
+check("Enhance offered on Windows (llama-cpp-python installed)", cfg["config"].get("enhanceSupported") is True)
+
+# parity with the Mac (2026-12-04): global hotkeys, wake/unlock warm-up, mute, tray badge
+hks = cfg["config"].get("hotkeys") or []
+check("global hotkeys registered (Ctrl+Alt+Shift+R/P/M/N)",
+      len(hks) == 4 and all(h["ok"] for h in hks) and hks[0]["keys"] == "Ctrl+Alt+Shift+R",
+      ", ".join(f"{h['keys']}={'ok' if h['ok'] else 'taken'}" for h in hks))
+check("screen-lock check answers (not locked on CI)", winplat.screen_locked() is False)
+check("wake/unlock timer runs on Windows", getattr(app, "_meeting_timer", None) is not None)
 try:
-    shell.call_sync(app.handle_ui, "setSetting", {"key": "dictation_enhance", "value": True})
-    check("Enhance refused on Windows", False)
-except ValueError:
-    check("Enhance refused on Windows", True)
+    import comtypes
+    comtypes.CoInitialize()
+    was = winplat.output_muted()
+    winplat.set_output_muted(not was)
+    flipped = winplat.output_muted() == (not was)
+    winplat.set_output_muted(was)
+    check("speaker mute toggles and is restored", flipped and winplat.output_muted() == was)
+except Exception as e:  # noqa: BLE001 — CI runners may have no audio output device
+    print(f"SKIP speaker mute (no output device here: {e!r})")
+# call detection: Windows' own "mic in use" record (what lights the taskbar mic icon)
+import winreg                                          # noqa: E402
+import echowrite_meetings as meetings                  # noqa: E402
+fake = meetings._MIC_KEY + r"\NonPackaged\C:#Program Files#Zoom#bin#Zoom.exe"
+with winreg.CreateKey(winreg.HKEY_CURRENT_USER, fake) as k:
+    winreg.SetValueEx(k, "LastUsedTimeStart", 0, winreg.REG_QWORD, 133000000000000000)
+    winreg.SetValueEx(k, "LastUsedTimeStop", 0, winreg.REG_QWORD, 0)
+try:
+    using = meetings.apps_using_mic()
+    check("call detection sees an app holding the mic", meetings.meeting_app(using) == "Zoom", str(using)[:120])
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, fake, 0, winreg.KEY_SET_VALUE) as k:
+        winreg.SetValueEx(k, "LastUsedTimeStop", 0, winreg.REG_QWORD, 133000000100000000)
+    check("…and notices when it lets go", meetings.meeting_app(meetings.apps_using_mic()) is None)
+finally:
+    winreg.DeleteKey(winreg.HKEY_CURRENT_USER, fake)
+img = app._image("rec")
+check("tray icon gets a recording badge", img.size == (64, 64) and img.getpixel((50, 50))[0] > 200)
 
 # menu model the tray renders
 spec = shell._menu_spec(app.menu)

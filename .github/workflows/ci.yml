@@ -45,6 +45,25 @@ jobs:
           .\venv\Scripts\python tests\test_win_dictation.py
           if ($LASTEXITCODE -ne 0) { exit 1 }
           .\venv\Scripts\python tests\test_win_app.py
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          .\venv\Scripts\python tests\test_win_context.py
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          .\venv\Scripts\python tests\test_win_live_window.py
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          .\venv\Scripts\python tests\test_win_meeting_parakeet.py
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/huggingface/hub/models--Qwen--Qwen2.5-1.5B-Instruct-GGUF
+          key: enhance-qwen2.5-1.5b-instruct-q4_k_m
+      - name: Enhance on Windows (Qwen2.5 1.5B, llama.cpp CPU) - production class, quality + safety + speed
+        shell: pwsh
+        env:
+          PYTHONUTF8: "1"
+        run: |
+          $m = .\venv\Scripts\python -c "from huggingface_hub import hf_hub_download; print(hf_hub_download('Qwen/Qwen2.5-1.5B-Instruct-GGUF', 'qwen2.5-1.5b-instruct-q4_k_m.gguf'))"
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          Get-CimInstance Win32_Processor | Select-Object Name, NumberOfCores, NumberOfLogicalProcessors | Format-List
+          .\venv\Scripts\python tests\eval_enhance_cpu.py "$m" --json enhance-windows.json --min-targeted 18 --min-safety 9 --max-median-ms 4000
       - name: test tools
         shell: pwsh
         run: .\venv\Scripts\python -m pip install -q -r requirements-dev.txt

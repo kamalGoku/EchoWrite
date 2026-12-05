@@ -12,9 +12,12 @@ mlx==0.32.4; sys_platform == "darwin" and platform_machine == "arm64"
 mlx-metal==0.32.4; sys_platform == "darwin" and platform_machine == "arm64"
 faster-whisper>=1.2.1        # every platform; the default on Windows / Intel Macs
 
-# Dictation "Enhance" (optional local LLM cleanup, Qwen2.5 7B) — Apple Silicon for now
+# Dictation "Enhance" (optional local LLM cleanup): Qwen2.5 7B on MLX (Apple Silicon)…
 mlx-lm==0.32.2; sys_platform == "darwin" and platform_machine == "arm64"
 transformers==5.22.2; sys_platform == "darwin" and platform_machine == "arm64"
+# …Qwen2.5 1.5B on llama.cpp (Windows, CPU). The prebuilt CPU wheel by its exact
+# URL + hash (PyPI only has the source, which needs a C++ compiler); no extra index.
+llama-cpp-python @ https://github.com/abetlen/llama-cpp-python/releases/download/v0.3.19/llama_cpp_python-0.3.19-cp312-cp312-win_amd64.whl#sha256=1843b30d90e35296dbd9bd0b2b753b42f0fafa6aec6d2b1c0fff352f801bc89b ; sys_platform == "win32" and platform_machine == "AMD64"
 
 # Audio
 sounddevice>=0.5.5
@@ -22,6 +25,8 @@ soundfile>=0.13.1
 numpy>=2.4,<3
 scipy>=1.17                  # resampling
 soundcard>=0.4.6; sys_platform == "win32"   # Windows: record what the PC plays (WASAPI loopback)
+pycaw==20260927; sys_platform == "win32"     # Windows: mute the speakers while dictating (IAudioEndpointVolume)
+comtypes>=1.4.8; sys_platform == "win32"     # Windows: COM for the above and UI Automation (text around the cursor)
 livekit==1.3.0               # its WebRTC AudioProcessingModule: speaker-echo removal on ME (local, no network)
 
 # Voice recognition (names the people on the Others channel)

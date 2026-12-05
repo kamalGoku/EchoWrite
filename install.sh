@@ -41,8 +41,12 @@ IFS=. read -r MAJ MIN _ <<<"$(sw_vers -productVersion)"
 if (( MAJ < 14 || (MAJ == 14 && ${MIN:-0} < 2) )); then
   warn "macOS $(sw_vers -productVersion): recording the other side of a call needs macOS 14.2 or later (dictation and your mic still work)."
 fi
-if [[ "$(uname -m)" != "arm64" ]]; then
+# The chip itself (uname -m says x86_64 in a Terminal running under Rosetta).
+APPLE_SILICON=0; [[ "$(sysctl -n hw.optional.arm64 2>/dev/null)" == 1 ]] && APPLE_SILICON=1
+if [[ $APPLE_SILICON == 0 ]]; then
   warn "Intel Mac: Parakeet, dictation and Enhance need Apple Silicon. Use the Whisper engine (Settings → Transcription)."
+elif [[ "$(sysctl -n sysctl.proc_translated 2>/dev/null)" == 1 ]]; then
+  warn "This Terminal runs under Rosetta (Intel mode). Turn off Finder → Get Info → \"Open using Rosetta\" for it and re-run, or the install below may stop."
 fi
 
 say "Homebrew packages"
@@ -52,15 +56,34 @@ fi
 brew list python@3.12 >/dev/null 2>&1 || brew install python@3.12
 brew list ffmpeg >/dev/null 2>&1 || brew install ffmpeg
 PY="$(brew --prefix python@3.12)/bin/python3.12"
+# pip picks packages for the Python's own architecture: an Intel (x86_64) Python
+# on an Apple Silicon Mac silently skips Parakeet / MLX (they're arm64-only),
+# and the app then can't transcribe. Usually an Intel Homebrew in /usr/local
+# (migrated from an Intel Mac, or installed under Rosetta).
+PY_ARCH="$("$PY" -c 'import platform; print(platform.machine())')"
+if [[ $APPLE_SILICON == 1 && "$PY_ARCH" != "arm64" ]]; then
+  echo
+  echo "This Mac has Apple Silicon, but Homebrew's Python ($PY) is an Intel ($PY_ARCH) build."
+  echo "EchoWrite's speech engine needs native (arm64) Python. To fix:"
+  echo "  1. Use a Terminal that doesn't run under Rosetta (Finder → Applications → Utilities →"
+  echo "     Terminal → Get Info → untick \"Open using Rosetta\")."
+  echo "  2. Install native Homebrew (it goes to /opt/homebrew):"
+  echo "       /bin/bash -c \"\$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)\""
+  echo "     and put it first in your PATH:  eval \"\$(/opt/homebrew/bin/brew shellenv)\""
+  echo "  3. Open a new Terminal window, check 'brew --prefix' prints /opt/homebrew, then re-run ./install.sh"
+  exit 1
+fi
 
 say "Python environment (./venv)"
-if [[ ! -x venv/bin/python ]] || ! venv/bin/python -c "import sys; assert sys.version_info[:2] == (3, 12)" 2>/dev/null; then
+# Rebuild ./venv when it's not Python 3.12 or not this Python's architecture
+# (a venv left by an earlier Intel/Rosetta attempt would keep missing Parakeet).
+if [[ ! -x venv/bin/python ]] || ! venv/bin/python -c "import sys, platform; assert sys.version_info[:2] == (3, 12) and platform.machine() == '$PY_ARCH'" 2>/dev/null; then
   rm -rf venv
   "$PY" -m venv venv
 fi
 venv/bin/python -m pip install -q --upgrade pip
 venv/bin/python -m pip install -q -r requirements.txt
-ARM=0; [[ "$(uname -m)" == "arm64" ]] && ARM=1
+ARM=0; [[ "$PY_ARCH" == "arm64" ]] && ARM=1
 if [[ $ARM == 1 ]]; then
   venv/bin/python -c "import parakeet_mlx, mlx_lm, sounddevice, rumps; print('dependencies OK')"
 else

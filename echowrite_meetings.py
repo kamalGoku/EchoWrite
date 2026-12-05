@@ -1,8 +1,12 @@
-"""Which apps are using the microphone right now (macOS 14.2+ Core Audio
-process objects), so EchoWrite can offer to record a call when Zoom, Teams,
-FaceTime… open the mic. Stdlib + ctypes + pyobjc only (runs in the .app).
+"""Which apps are using the microphone right now, so EchoWrite can offer to
+record a call when Zoom, Teams, FaceTime… open the mic.
 
-Only the *identity* of apps holding an input stream is read — no audio.
+  macOS 14.2+: Core Audio process objects (stdlib + ctypes + pyobjc; runs in the .app)
+  Windows 10/11: the privacy "microphone in use" records Windows keeps per app
+                 (HKCU CapabilityAccessManager ConsentStore — the same data that
+                 lights the mic icon in the taskbar)
+
+Only the *identity* of apps holding the microphone is read — no audio.
 """
 
 from __future__ import annotations
@@ -28,6 +32,21 @@ MEETING_APPS = {
     "org.mozilla.firefox": "Firefox",
     "company.thebrowser.Browser": "Arc",
 }
+
+# Windows: the executable (NonPackaged) or package-family prefix (Store apps).
+MEETING_APPS_WIN = {
+    "zoom.exe": "Zoom",
+    "ms-teams.exe": "Microsoft Teams", "teams.exe": "Microsoft Teams", "msteams_": "Microsoft Teams",
+    "ciscocollabhost.exe": "Webex", "webex.exe": "Webex", "atmgr.exe": "Webex",
+    "chime.exe": "Amazon Chime",
+    "slack.exe": "Slack",
+    "discord.exe": "Discord",
+    "whatsapp.exe": "WhatsApp", "5319275a.whatsappdesktop_": "WhatsApp",
+    "skype.exe": "Skype", "microsoft.skypeapp_": "Skype",
+    "chrome.exe": "Google Chrome", "msedge.exe": "Microsoft Edge", "firefox.exe": "Firefox",
+    "brave.exe": "Brave", "opera.exe": "Opera", "arc.exe": "Arc",
+}
+_MIC_KEY = r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone"
 
 _ca = None
 
@@ -76,9 +95,59 @@ def _bundle_id(obj: int) -> str:
         return ""
 
 
+def _win_apps_using_mic() -> list[tuple[int, str]]:
+    """Windows: [(-1, app key)] — exe name (lowercase) for desktop apps, the
+    package family name for Store apps — whose microphone use hasn't ended
+    (LastUsedTimeStop == 0). No pids: the registry keeps none."""
+    import winreg
+    out: list[tuple[int, str]] = []
+
+    def in_use(k) -> bool:
+        try:
+            start = winreg.QueryValueEx(k, "LastUsedTimeStart")[0]
+            stop = winreg.QueryValueEx(k, "LastUsedTimeStop")[0]
+            return bool(start) and stop == 0
+        except OSError:
+            return False
+
+    try:
+        root = winreg.OpenKey(winreg.HKEY_CURRENT_USER, _MIC_KEY)
+    except OSError:
+        return out
+    with root:
+        i = 0
+        while True:
+            try:
+                name = winreg.EnumKey(root, i)
+            except OSError:
+                break
+            i += 1
+            with winreg.OpenKey(root, name) as k:
+                if name == "NonPackaged":       # desktop apps: one subkey per exe path, '\' written as '#'
+                    j = 0
+                    while True:
+                        try:
+                            sub = winreg.EnumKey(k, j)
+                        except OSError:
+                            break
+                        j += 1
+                        with winreg.OpenKey(k, sub) as sk:
+                            if in_use(sk):
+                                out.append((-1, sub.replace("#", "\\").lower()))
+                elif in_use(k):
+                    out.append((-1, name.lower()))
+    return out
+
+
 def apps_using_mic() -> list[tuple[int, str]]:
-    """[(pid, bundle id)] of processes with a running input stream. [] off macOS
-    or before 14.2 (no process objects) — never raises."""
+    """[(pid, bundle id)] of processes with a running input stream (macOS), or
+    [(-1, exe path / package)] (Windows). [] elsewhere or before macOS 14.2 —
+    never raises."""
+    if sys.platform == "win32":
+        try:
+            return _win_apps_using_mic()
+        except Exception:  # noqa: BLE001 — detection is a nicety
+            return []
     if sys.platform != "darwin":
         return []
     try:
@@ -108,6 +177,10 @@ def meeting_app(using: list[tuple[int, str]], exclude_pids: set[int] = frozenset
     for pid, bid in using:
         if pid in exclude_pids or not bid:
             continue
+        exe = bid.rsplit("\\", 1)[-1].lower()            # Windows: an exe path or a package family name
+        for key, name in MEETING_APPS_WIN.items():
+            if exe == key or (key.endswith("_") and bid.lower().startswith(key)):
+                return name
         for prefix, name in MEETING_APPS.items():
             if bid == prefix or bid.startswith(prefix + "."):
                 return name

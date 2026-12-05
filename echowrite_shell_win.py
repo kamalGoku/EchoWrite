@@ -213,11 +213,21 @@ class App:
     @title.setter
     def title(self, value: str) -> None:
         self._title = value
-        if _icon is not None:               # the tray shows it as the tooltip
+        if _icon is not None:               # the tray shows it as the tooltip…
             try:
                 _icon.title = f"{self.name} {value}".strip()
             except Exception:  # noqa: BLE001
                 pass
+            # …and the icon gets a badge, like the Mac menu-bar title: red =
+            # recording, amber = paused, blue = transcribing in the background.
+            badge = ("rec" if value.startswith("●") else "paused" if value.startswith("⏸")
+                     else "busy" if "⋯" in value else None)
+            if badge != getattr(self, "_badge", None):
+                self._badge = badge
+                try:
+                    _icon.icon = self._image(badge)
+                except Exception:  # noqa: BLE001
+                    pass
 
     @property
     def menu(self):
@@ -231,7 +241,19 @@ class App:
                 it[0]._children = list(it[1])
         _refresh_menu()
 
-    def _image(self):
+    _BADGES = {"rec": (229, 57, 53, 255), "paused": (245, 166, 35, 255), "busy": (37, 99, 235, 255)}
+
+    def _image(self, badge: str | None = None):
+        img = self._base_image()
+        if badge in self._BADGES:
+            from PIL import ImageDraw
+            img = img.convert("RGBA").resize((64, 64))
+            d = ImageDraw.Draw(img)
+            d.ellipse((36, 36, 63, 63), fill=(255, 255, 255, 255))     # white ring keeps it visible on any taskbar
+            d.ellipse((40, 40, 59, 59), fill=self._BADGES[badge])
+        return img
+
+    def _base_image(self):
         from PIL import Image, ImageDraw
         if self.icon_path and Path(self.icon_path).exists():
             try:
@@ -266,7 +288,8 @@ class App:
         win.run_main_loop()                 # blocks until quit_application()
 
 
-def notification(title: str, subtitle: str, message: str) -> None:
+def notification(title: str, subtitle: str, message: str, **_kw) -> None:
+    """A tray balloon (no click action on Windows: data= from rumps is ignored)."""
     if _icon is not None:
         try:
             _icon.notify(message or subtitle, f"{title} — {subtitle}" if subtitle and message else (subtitle or title))

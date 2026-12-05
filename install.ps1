@@ -19,6 +19,7 @@ typed), as a tray app with the same window as on the Mac.
 Options:
   -Model <name>        Whisper model to download: large-v3-turbo (default), small, base, tiny
   -NoModels            skip the model download
+  -WithEnhance         also download the Enhance model (Qwen2.5 1.5B, ~1 GB)
   -NoDesktopShortcut   only the Start-menu shortcut
   -NoLaunch            don't start EchoWrite at the end
   -Uninstall           remove the shortcuts and the login item (keeps recordings and settings)
@@ -28,6 +29,7 @@ running EchoWrite is closed first and started again at the end.
 param(
     [string]$Model = "large-v3-turbo",
     [switch]$NoModels,
+    [switch]$WithEnhance,
     [switch]$NoDesktopShortcut,
     [switch]$NoLaunch,
     [switch]$Uninstall
@@ -125,7 +127,7 @@ if (-not $ok) {
 & $venvPy -m pip install -q --upgrade pip
 & $venvPy -m pip install -q -r requirements.txt
 if ($LASTEXITCODE -ne 0) { throw "pip install failed - see the messages above" }
-& $venvPy -c "import faster_whisper, sounddevice, soundfile, soundcard, sherpa_onnx; print('dependencies OK')"
+& $venvPy -c "import faster_whisper, sounddevice, soundfile, soundcard, sherpa_onnx, llama_cpp; print('dependencies OK')"
 if ($LASTEXITCODE -ne 0) { throw "a dependency didn't import - see the messages above" }
 
 if (-not $NoModels) {
@@ -156,6 +158,12 @@ else:
     if (-not $repo) { throw "unknown model '$Model' (large-v3-turbo, large-v3, medium, small, base, tiny)" }
     & $venvPy -c "import sys; from huggingface_hub import snapshot_download; snapshot_download(sys.argv[1]); print('  ', sys.argv[1])" $repo
     if ($LASTEXITCODE -ne 0) { throw "model download failed" }
+
+    if ($WithEnhance) {
+        Say "Enhance model (Qwen2.5 1.5B Instruct, GGUF, ~1 GB, one-time)"
+        & $venvPy -c "from huggingface_hub import hf_hub_download; print('  ', hf_hub_download('Qwen/Qwen2.5-1.5B-Instruct-GGUF', 'qwen2.5-1.5b-instruct-q4_k_m.gguf'))"
+        if ($LASTEXITCODE -ne 0) { throw "Enhance model download failed" }
+    }
 }
 
 Say "EchoWrite app (Start menu + desktop shortcut)"

@@ -66,7 +66,7 @@ Compare two Macs yourself: `./venv/bin/python tools/bench_dictation.py`.
 
 **Meetings**
 - Records **your mic + what your computer plays** on two channels. There's no virtual audio driver: it uses a Core Audio tap on macOS 14.2+ and WASAPI loopback on Windows.
-- Transcribes each channel separately (Parakeet-TDT v2 on MLX, or faster-whisper) and merges them into a `ME:` / `OTHERS:` conversation.
+- Transcribes each channel separately (Parakeet-TDT v2 on MLX, the same Parakeet as ONNX on Windows, or faster-whisper) and merges them into a `ME:` / `OTHERS:` conversation.
 - **Saved voices**: tells the people on the call apart, names them from voiceprints you saved earlier, and does it live during the call.
 - **Detects calls** (macOS): when Zoom, Teams, FaceTime, Slack, Webex or a browser call opens your mic, EchoWrite offers to record. It can also start and stop recording by itself.
 - **Imports** any audio or video file (mp3, m4a, mp4, mov, webm…) and transcribes it, with live progress.
@@ -140,16 +140,16 @@ install.cmd                  # or double-click install.cmd in File Explorer; -Mo
 
 `install.cmd` runs `install.ps1`, which:
 1. installs Python 3.12 with winget if needed and creates `.\venv`;
-2. downloads the dictation model (Parakeet ONNX, ~640 MB) and the meeting model (Whisper large-v3-turbo, ~1.6 GB);
+2. downloads Parakeet ONNX (~640 MB; it transcribes both dictation and meetings) and a Whisper model as the alternative meeting engine (large-v3-turbo, ~1.6 GB); `-WithEnhance` also fetches the Enhance model (Qwen2.5 1.5B, ~1 GB);
 3. adds **EchoWrite** to the Start menu and the desktop, and starts it.
 
-EchoWrite lives in the **system tray** (bottom right, maybe under the ^ arrow) and has the same window as on the Mac. It records your mic and what the PC plays (WASAPI loopback, **no virtual audio driver**). To dictate, **hold Right Ctrl**, speak and let go. Windows asks once to let desktop apps use the microphone; allow it.
+EchoWrite lives in the **system tray** (bottom right, maybe under the ^ arrow) and has the same window as on the Mac. It records your mic and what the PC plays (WASAPI loopback, **no virtual audio driver**). To dictate, **hold Right Ctrl**, speak and let go. The global shortcuts are **Ctrl+Alt+Shift** + R / P / M / N (the Mac's ⌃⌥⌘), and the floating live transcript stays on top while you record. Windows asks once to let desktop apps use the microphone; allow it.
 
 It's safe to re-run after `git pull`: it closes EchoWrite first and starts it again, and won't run during a recording.
 - **Updating:** Settings → General → Updates in the app.
 - **Uninstall:** `install.cmd -Uninstall` removes the shortcuts and login item and keeps your recordings.
 
-Enhance (the local LLM cleanup), call detection, file import and dictation history are Mac-only for now. Details: [Windows port](docs/windows-port.md).
+Windows has the same features as the Mac: Enhance (Qwen2.5 1.5B on the CPU via llama.cpp: 19/20 targeted cases, 10/10 safety, ~0.6 s median), call detection and auto-record, matching the text around the cursor (UI Automation), muting the speakers while you dictate, warm-up after sleep, file import and dictation history. Details: [Windows port](docs/windows-port.md).
 
 **Using an AI coding agent?** Ask it to "install EchoWrite". [AGENTS.md](AGENTS.md) tells it to detect the OS and run `install.sh` (Mac) or `install.cmd` (Windows).
 
@@ -242,7 +242,7 @@ A 🎙 item appears in the menu bar and the main window opens (turn that off in 
 - **Stats**: recordings, hours, words, your talk share, hours per week and storage used. Dictation stats and history are on their own tabs.
 - **Settings**: mic, system-audio-only, live preview, call detection, speaker echo removal, auto-stop, engine + model (with a one-click download for models not yet on disk), shortcuts, open at login and updates.
 
-**Detect calls** (macOS 14.2+, Settings → Recording, on by default): when Zoom, Teams, FaceTime, Slack, Webex, Discord, WhatsApp or a browser call starts using your microphone, a notification offers to record it; click it to start. Turn on **Record calls automatically** and EchoWrite starts by itself, then stops 15 s after the call app lets go of the mic. EchoWrite only checks *which* app holds the mic, never its audio.
+**Detect calls** (macOS 14.2+ and Windows, Settings → Recording, on by default): when Zoom, Teams, FaceTime, Slack, Webex, Discord, WhatsApp or a browser call starts using your microphone, a notification offers to record it; click it to start. Turn on **Record calls automatically** and EchoWrite starts by itself, then stops 15 s after the call app lets go of the mic. EchoWrite only checks *which* app holds the mic, never its audio.
 
 **Global shortcuts** (work in any app, no Accessibility permission needed):
 
@@ -312,7 +312,7 @@ All gestures work with it. On a Logitech or other external keyboard, macOS usual
   - Every change saves at once.
 - **Enhance** (**Dictation** page, off by default): a local AI model (Qwen2.5 7B, a one-time ~4.3 GB download) also fixes self-corrections ("Friday at 3, no actually 4" → "Friday at 4"), numbers, stutters and punctuation. It adds ~0.15–0.5 s per dictation and still runs 100% on your Mac. A guard checks every result: if the model answered your words instead of cleaning them ("Sure! Here is a poem…"), dropped a request you dictated, or echoed its own instructions, you get the rule-based text instead.
 - **Style per app:** chats are casual (short messages lose the final period), email and everything else are formal; "very casual" also lowercases sentence starts. EchoWrite uses only the front app's name, nothing from its window.
-- **Match the text around the cursor** (macOS): at paste time, EchoWrite reads only the text just before and after the cursor to fit the first letter's case, the spaces and the final period. That text is never stored and never read from password fields.
+- **Match the text around the cursor** (Accessibility on macOS, UI Automation on Windows): at paste time, EchoWrite reads only the text just before and after the cursor to fit the first letter's case, the spaces and the final period. That text is never stored and never read from password fields.
 - **The pill:** while you dictate, a small dark pill at the bottom of the screen shows a live waveform of your voice (a red dot = hands-free), then a wave of dots while transcribing, then "✓ N words · 0.3s". It never takes focus and is hidden from screen sharing.
 - **Clipboard:** it's restored after each paste (a password manager's copied password is left cleared). By default nothing is stored except the last dictation, in memory.
 - **Dictation history (opt-in):** under **Keep dictation history**, pick 1, 7 or 30 days to keep each dictation's audio and text on this Mac. **Stats → History** plays, copies or deletes them, and everything older is deleted automatically. **Off** deletes everything kept so far.
@@ -448,9 +448,9 @@ First-launch caveats:
 - The mic opens only while you hold fn (or while hands-free is on).
 - The text goes straight into your app via the clipboard, and your previous clipboard is restored.
 - By default EchoWrite stores no dictated text. The log and `dictation_stats.jsonl` hold counts only. If you turn on **dictation history**, audio and text are kept in `dictation_history/` on this Mac for the period you chose (gitignored, deleted automatically; Off deletes everything).
-- Enhance's LLM (Qwen2.5 7B) runs locally via MLX.
+- Enhance's LLM runs locally: Qwen2.5 7B via MLX on a Mac, Qwen2.5 1.5B via llama.cpp on Windows.
 
-**Call detection** reads only which app is using the microphone, through Core Audio's process list. It never reads that app's audio or windows.
+**Call detection** reads only which app is using the microphone, through Core Audio's process list (Mac) or Windows' own "microphone in use" privacy records. It never reads that app's audio or windows.
 
 **Network.** No cloud APIs are called. The app window is a local page (`ui/`) whose content-security policy blocks all network access. The only network calls EchoWrite ever makes are ones you ask for:
 - Check for Updates (GitHub);
@@ -527,10 +527,12 @@ Downloaded on your machine by the installer or a Download button (not part of th
 | [NVIDIA Parakeet TDT 0.6B v2](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v2) (MLX conversion by mlx-community; int8 ONNX by sherpa-onnx) | speech-to-text (meetings + dictation) | CC BY 4.0 |
 | [OpenAI Whisper](https://github.com/openai/whisper) via [faster-whisper](https://github.com/SYSTRAN/faster-whisper) | speech-to-text fallback | MIT |
 | [Qwen2.5-7B-Instruct](https://huggingface.co/Qwen/Qwen2.5-7B-Instruct) (4-bit MLX) | dictation Enhance (optional) | Apache-2.0 |
+| [Qwen2.5-1.5B-Instruct](https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF) (Q4_K_M GGUF) via [llama-cpp-python](https://github.com/abetlen/llama-cpp-python) / [llama.cpp](https://github.com/ggml-org/llama.cpp) | dictation Enhance on Windows (optional) | Apache-2.0 (model), MIT (llama.cpp) |
 | [Llama 3.2 3B Instruct](https://huggingface.co/meta-llama/Llama-3.2-3B-Instruct) (4-bit MLX) | older Enhance model, used only until Qwen is downloaded | Llama 3.2 Community License |
 | NVIDIA TitaNet-large via [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) | voice recognition (optional) | CC BY 4.0 (model), Apache-2.0 (sherpa-onnx) |
 | [parakeet-mlx](https://github.com/senstella/parakeet-mlx), [MLX](https://github.com/ml-explore/mlx), [mlx-lm](https://github.com/ml-explore/mlx-lm) | running the models on Apple Silicon | Apache-2.0 / MIT |
 | [PyAV](https://github.com/PyAV-Org/PyAV) (a faster-whisper dependency) | decoding imported audio/video files | BSD-3-Clause |
+| [pycaw](https://github.com/AndreMiras/pycaw) + [comtypes](https://github.com/enthought/comtypes) | Windows: muting the speakers while dictating, text around the cursor | MIT |
 | [LiveKit Python SDK](https://github.com/livekit/python-sdks) (its WebRTC AudioProcessingModule, used offline) | speaker echo removal | Apache-2.0 (SDK), BSD-3-Clause (WebRTC) |
 
 Thanks also to the open-source dictation community: ideas from the FreeFlow and SpeakoFlow projects shaped EchoWrite's Enhance safety checks.
