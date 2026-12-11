@@ -82,12 +82,22 @@ MAX_DICTATION_S = 600.0     # Parakeet's single-pass limit (longer audio needs c
 LEVEL_EVERY_S = 0.04          # 25 level updates/s: smooth waveform in the pill
 PASTE_RESTORE_S = 0.6       # keep our text on the clipboard this long
 
-SOUNDS = {                  # macOS system sounds — no third-party assets
+# Our own sounds (tools/make_sounds.py synthesises them — original, ≤ 0.2 s). The
+# macOS system sounds they replace are the fallback if a file is missing; those
+# ran 0.56–2.16 s, so the stop sound was still ringing as the text landed.
+_SOUND_DIR = HERE / "assets" / "sounds"
+_SYSTEM_SOUNDS = {
     "start": "/System/Library/Sounds/Tink.aiff",
     "lock": "/System/Library/Sounds/Morse.aiff",
     "stop": "/System/Library/Sounds/Pop.aiff",
     "cancel": "/System/Library/Sounds/Funk.aiff",
+    "paste": None,                      # no system fallback: a missing tick is fine
 }
+SOUNDS = {name: (str(_SOUND_DIR / f"{name}.wav") if (_SOUND_DIR / f"{name}.wav").exists() else sys_path)
+          for name, sys_path in _SYSTEM_SOUNDS.items()}
+# 0.11 = -10 dB from the 0.35 the system sounds used: at 0.35 they played
+# ~9-10 dB louder than other dictation apps' cues (rms -26 vs -35..-37 dBFS).
+SOUND_VOLUME = 0.11
 
 
 _INTERACTIVE = sys.stdout.isatty()      # run by hand in a terminal, not by the app
@@ -1800,12 +1810,74 @@ def play(name: str, enabled: bool) -> None:
     if IS_WINDOWS:
         return _win.play(name, enabled)
     path = SOUNDS.get(name)
-    if enabled and path and os.path.exists(path):
-        # Spawning afplay costs ~25 ms in this (large) process; don't make the
-        # dictation wait for it.
-        threading.Thread(target=subprocess.Popen, daemon=True, args=(
-            ["/usr/bin/afplay", "-v", "0.35", path],),
-            kwargs={"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}).start()
+    if not (enabled and path and os.path.exists(path)):
+        return
+    if _loaded_sound(name, path) is not None:
+        # Preloaded NSSound on one long-lived player thread. It used to spawn
+        # afplay per sound (a process start + file decode each time), which is
+        # what made the start sound feel late. NSSound.play() itself blocks
+        # 20-100 ms while the output wakes, so it never runs on the caller (the
+        # key handler) — the caller only drops a name on a queue.
+        _player().put(name)
+        return
+    threading.Thread(target=subprocess.Popen, daemon=True, args=(
+        ["/usr/bin/afplay", "-v", str(SOUND_VOLUME), path],),
+        kwargs={"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}).start()
+
+
+_LOADED: dict[str, object] = {}
+
+
+def _loaded_sound(name: str, path: str):
+    """The NSSound for `name`, loaded once (None if AppKit can't load it — then
+    play() falls back to afplay)."""
+    if name not in _LOADED:
+        snd = None
+        try:
+            from AppKit import NSSound
+            snd = NSSound.alloc().initWithContentsOfFile_byReference_(path, False)
+            if snd is not None:
+                snd.setVolume_(SOUND_VOLUME)
+        except Exception:
+            snd = None
+        _LOADED[name] = snd
+    return _LOADED[name]
+
+
+_PLAYER: "queue.Queue[str] | None" = None
+
+
+def _player() -> "queue.Queue[str]":
+    global _PLAYER
+    if _PLAYER is None:
+        _PLAYER = queue.Queue()
+
+        def run(q=_PLAYER):
+            while True:
+                snd = _LOADED.get(q.get())
+                if snd is not None:
+                    snd.stop()              # restart if it's still playing
+                    snd.play()
+        threading.Thread(target=run, name="sounds", daemon=True).start()
+    return _PLAYER
+
+
+def preload_sounds(enabled: bool) -> None:
+    """Load every sound up front, and wake the audio output once with a silent
+    play, so the first dictation pays neither the decode nor the ~100 ms output
+    wake-up."""
+    if not enabled or IS_WINDOWS:
+        return
+    for name, path in SOUNDS.items():
+        if path and os.path.exists(path):
+            _loaded_sound(name, path)
+    warm = _LOADED.get("paste")
+    if warm is not None:
+        warm.setVolume_(0.0)
+        warm.play()
+        time.sleep(warm.duration() + 0.02)
+        warm.stop()
+        warm.setVolume_(SOUND_VOLUME)
 
 
 _MISSING_MIC_TOLD: str | None = None
@@ -2300,6 +2372,7 @@ class Dictation:
         tm["format"] = time.monotonic()
         self._paste(text)
         tm["paste"] = time.monotonic()
+        play("paste", self.args.sounds)     # a tiny tick: the text landed
         if enter:
             time.sleep(0.05)
             press_return()
@@ -2399,6 +2472,7 @@ class Dictation:
             emit("hint Wispr Flow is running and may listen to the same key — quit it to avoid double typing")
         if self.quit.is_set():
             return 0
+        preload_sounds(self.args.sounds)          # the first start sound plays without a decode
         emit("ready")
         emit("state idle")
         while not self.quit.is_set():

@@ -59,7 +59,13 @@ window.addEventListener("unhandledrejection", (e) => {
   reportError(`unhandled: ${e.reason && (e.reason.message || e.reason)} ${e.reason && e.reason.stack || ""}`);
 });
 
-const call = (cmd, args) => echowrite.call(cmd, args).catch((e) => { toast(e.message, "err"); throw e; });
+// PERF.app = time spent waiting for the app (Python) during the current tab switch.
+const PERF = { app: 0 };
+const call = (cmd, args) => {
+  const t = performance.now();
+  return echowrite.call(cmd, args).then((r) => { PERF.app += performance.now() - t; return r; })
+    .catch((e) => { toast(e.message, "err"); throw e; });
+};
 const on = (name, fn) => (handlers[name] = handlers[name] || []).push(fn);
 
 // ---------- icons ----------
@@ -318,6 +324,18 @@ function updateMeters() {
 // ---------- router ----------
 
 function go(view, opts = {}) {
+  // A slow tab switch (> 120 ms from click to the new page on screen) is
+  // written to the app log with how much of it was the app vs drawing.
+  const t0 = performance.now(), from = S.view;
+  PERF.app = 0;
+  const r = goView(view, opts);
+  Promise.resolve(r).finally(() => requestAnimationFrame(() => requestAnimationFrame(() => {
+    const ms = performance.now() - t0;
+    if (ms > 120) echowrite.call("log", { msg: `slow tab ${from} -> ${view}: ${Math.round(ms)} ms (waiting for the app ${Math.round(PERF.app)} ms, drawing ${Math.round(ms - PERF.app)} ms, ${document.querySelectorAll("#view *").length} elements)` }).catch(() => {});
+  })));
+  return r;
+}
+function goView(view, opts) {
   if (S.view === "detail" && view !== "detail") stopAudio();
   S.view = view;
   renderNav();

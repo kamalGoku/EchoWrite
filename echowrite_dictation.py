@@ -177,14 +177,31 @@ def _pill_view_class():
             return NSAttributedString.alloc().initWithString_attributes_(text, self._attrs).size().width
 
         def tick_(self, _timer):
-            t = time.monotonic() - self.t0
-            # ease toward targets (frame-rate independent enough at 60 fps)
-            self.alpha += (self.alpha_target - self.alpha) * 0.28
-            self.scale += ((1.0 if self.alpha_target else 0.9) - self.scale) * 0.25
-            self.cur_w += (self.target_w - self.cur_w) * 0.24
+            now = time.monotonic()
+            t = now - self.t0
+            # Time-based easing: each constant is the per-frame factor tuned at
+            # 60 fps, scaled to the real gap since the last tick. Fixed per-tick
+            # factors made a late NSTimer tick (a busy main thread) show as a
+            # stutter; this keeps the motion speed constant whatever the cadence.
+            n = min(4.0, max(0.25, (now - getattr(self, "_last_tick", now - 1 / 60)) * 60))
+            self._last_tick = now
+
+            def ease(k):
+                return 1.0 - (1.0 - k) ** n
+            # Target speeds, measured frame by frame from a screen recording of a
+            # snappy dictation pill (2026-12-11): it grows in with a ~25 ms time
+            # constant (90% in ~60 ms, settled ~90 ms), changes width the same way
+            # and shrinks away with ~30 ms (gone in ~100 ms). Ours ran ~2x slower
+            # (0.28 / 0.25 / 0.24 per frame = 50-58 ms). 0.487 / 0.426 are those
+            # time constants as per-frame factors at 60 fps.
+            k_in, k_out = 0.487, 0.426
+            k = k_in if self.alpha_target else k_out
+            self.alpha += (self.alpha_target - self.alpha) * ease(k)
+            self.scale += ((1.0 if self.alpha_target else 0.9) - self.scale) * ease(k)
+            self.cur_w += (self.target_w - self.cur_w) * ease(k_in)
             rise = self.level_target > self.level
-            self.level += (self.level_target - self.level) * (0.5 if rise else 0.12)
-            self.level_target *= 0.93    # decay between level updates
+            self.level += (self.level_target - self.level) * ease(0.5 if rise else 0.12)
+            self.level_target *= 0.93 ** n    # decay between level updates
             for i in range(BARS):
                 if self.mode in ("listening", "locked"):
                     wave = 0.55 + 0.45 * math.sin(t * 7.5 + i * 0.85) * math.sin(t * 2.3 + i * 0.4)
@@ -193,17 +210,31 @@ def _pill_view_class():
                 else:
                     target = 0.0
                 k = 0.45 if target > self.bars[i] else 0.18
-                self.bars[i] += (target - self.bars[i]) * k
+                self.bars[i] += (target - self.bars[i]) * ease(k)
             if self.alpha_target == 0.0 and self.alpha < 0.02:
                 self.alpha = 0.0
                 if self.on_hidden:
                     self.on_hidden()
-            self.setNeedsDisplay_(True)
+            # The fade is the layer's opacity (composited by the GPU), not a
+            # repaint: drawRect_ draws at full strength.
+            layer = self.layer()
+            if layer is not None:
+                layer.setOpacity_(self.alpha)
+            # Repaint only when something visible moved — a settled text chip
+            # needs no 60 fps redraw.
+            sig = (self.mode, round(self.scale, 3), round(self.cur_w, 1), self.text,
+                   tuple(round(b, 3) for b in self.bars))
+            if self.mode in ("listening", "locked", "transcribing") or sig != getattr(self, "_drawn", None):
+                self._drawn = sig
+                self.setNeedsDisplay_(True)
 
         # -- drawing --
         def drawRect_(self, _rect):
             if self.alpha <= 0.0:
                 return
+            # Layer-backed: the layer's opacity does the fade, so draw at full
+            # strength (also no darker overlaps mid-fade). No layer → old path.
+            A = 1.0 if self.layer() is not None else self.alpha
             b = self.bounds()
             h = 34.0 * self.scale
             w = max(h, self.cur_w * self.scale)
@@ -214,14 +245,14 @@ def _pill_view_class():
             sh = NSShadow.alloc().init()
             sh.setShadowBlurRadius_(12.0)
             sh.setShadowOffset_((0, -3))
-            sh.setShadowColor_(NSColor.colorWithWhite_alpha_(0.0, 0.35 * self.alpha))
+            sh.setShadowColor_(NSColor.colorWithWhite_alpha_(0.0, 0.35 * A))
             sh.set()
             capsule = NSBezierPath.bezierPathWithRoundedRect_xRadius_yRadius_(
                 NSMakeRect(x, y, w, h), h / 2, h / 2)
-            NSColor.colorWithCalibratedRed_green_blue_alpha_(0.07, 0.07, 0.08, 0.92 * self.alpha).setFill()
+            NSColor.colorWithCalibratedRed_green_blue_alpha_(0.07, 0.07, 0.08, 0.92 * A).setFill()
             capsule.fill()
             ctx.restoreGraphicsState()
-            NSColor.colorWithWhite_alpha_(1.0, 0.13 * self.alpha).setStroke()
+            NSColor.colorWithWhite_alpha_(1.0, 0.13 * A).setStroke()
             capsule.setLineWidth_(1.0)
             capsule.stroke()
 
@@ -231,13 +262,13 @@ def _pill_view_class():
                 left = x + 16 * self.scale
                 if self.mode == "locked":                       # hands-free: pulsing red dot
                     r = 3.6 * self.scale
-                    a = (0.85 + 0.15 * math.sin(t * 4.0)) * self.alpha
+                    a = (0.85 + 0.15 * math.sin(t * 4.0)) * A
                     NSColor.colorWithCalibratedRed_green_blue_alpha_(1.0, 0.27, 0.23, a).setFill()
                     NSBezierPath.bezierPathWithOvalInRect_(NSMakeRect(left - r, cy - r, 2 * r, 2 * r)).fill()
                 bw, gap = 3.0 * self.scale, 3.0 * self.scale
                 total = BARS * bw + (BARS - 1) * gap
                 bx = x + (w - total) / 2 + (8 * self.scale if self.mode == "locked" else 0)
-                NSColor.colorWithWhite_alpha_(1.0, 0.95 * self.alpha).setFill()
+                NSColor.colorWithWhite_alpha_(1.0, 0.95 * A).setFill()
                 for i in range(BARS):
                     bh = max(bw, (3.0 + 17.0 * self.bars[i]) * self.scale)
                     NSBezierPath.bezierPathWithRoundedRect_xRadius_yRadius_(
@@ -249,14 +280,14 @@ def _pill_view_class():
                 for i in range(n):
                     ph = 0.5 + 0.5 * math.sin(t * 6.0 - i * 0.9)
                     dy = 3.5 * self.scale * ph
-                    NSColor.colorWithWhite_alpha_(1.0, (0.35 + 0.6 * ph) * self.alpha).setFill()
+                    NSColor.colorWithWhite_alpha_(1.0, (0.35 + 0.6 * ph) * A).setFill()
                     NSBezierPath.bezierPathWithOvalInRect_(
                         NSMakeRect(bx + i * (d + gap), cy - d / 2 + dy - 1.5, d, d)).fill()
             elif self.mode == "text" and self.text and self.cur_w > self.target_w * 0.8:
                 s = NSAttributedString.alloc().initWithString_attributes_(self.text, self._attrs)
                 sz = s.size()
                 if sz.width < w - 20:
-                    a = min(1.0, self.alpha)
+                    a = min(1.0, A)
                     if a < 1.0:
                         s = NSAttributedString.alloc().initWithString_attributes_(self.text, {
                             NSFontAttributeName: self._attrs[NSFontAttributeName],
@@ -299,8 +330,14 @@ class DictationPill:
         from AppKit import NSMakeRect
         self.view = _pill_view_class().alloc().initWithFrame_(
             NSMakeRect(0, 0, self.WIDTH, self.HEIGHT)).setup()
+        # Layer-backed: drawing lands in a GPU-composited layer and the fade is
+        # the layer's opacity (tick_), instead of repainting the window at 60 fps.
+        self.view.setWantsLayer_(True)
+        if self.view.layer() is not None:
+            self.view.layer().setOpacity_(0.0)
         self.view.on_hidden = self._hidden
         self.panel, self._policy = None, None
+        self._lent_policy = None        # the policy we switched away from to show (see _show)
         self._make_panel()
         self.timer = None
         self.state = "idle"
@@ -345,9 +382,18 @@ class DictationPill:
     def _start_timer(self) -> None:
         if self.timer is None:
             from AppKit import NSRunLoop, NSRunLoopCommonModes, NSTimer
+            # A display link ticks once per screen refresh, in step with it. The
+            # fixed 1/60 s NSTimer it replaces judders on a 100 Hz display (60
+            # doesn't divide 100, so frames are held 1 or 2 refreshes unevenly);
+            # a vsync-driven animation (as in browsers) is what looks smooth.
+            # tick_ eases by elapsed time, so any refresh rate is fine.
+            if hasattr(self.view, "displayLinkWithTarget_selector_"):     # macOS 14+
+                self.timer = self.view.displayLinkWithTarget_selector_(self.view, "tick:")
+                # Common modes: keep animating while a menu is open.
+                self.timer.addToRunLoop_forMode_(NSRunLoop.currentRunLoop(), NSRunLoopCommonModes)
+                return
             self.timer = NSTimer.timerWithTimeInterval_target_selector_userInfo_repeats_(
                 1 / 60, self.view, "tick:", None, True)
-            # Common modes: keep animating while a menu is open.
             NSRunLoop.currentRunLoop().addTimer_forMode_(self.timer, NSRunLoopCommonModes)
 
     def _hidden(self) -> None:
@@ -357,12 +403,37 @@ class DictationPill:
                 self.timer.invalidate()
                 self.timer = None
             self.view.mode = "hidden"
+            self._return_policy()
+
+    def _borrow_accessory(self) -> None:
+        """Become a menu-bar (Accessory) app while the pill shows. macOS draws a
+        Regular app's windows only on its own Spaces — so with the main window
+        open (which flips EchoWrite to Regular) the pill vanished over another
+        app's full-screen window, whatever its level or collection behaviour.
+        Electron does the same switch for its visibleOnFullScreen windows."""
+        from AppKit import NSApp
+        ACCESSORY, REGULAR = 1, 0
+        if self._lent_policy is None and NSApp.activationPolicy() == REGULAR:
+            self._lent_policy = REGULAR
+            NSApp.setActivationPolicy_(ACCESSORY)
+
+    def _return_policy(self) -> None:
+        """Back to Regular after the pill hides — but only if the main window is
+        still open (closing it already switched to Accessory on purpose)."""
+        if self._lent_policy is None:
+            return
+        from AppKit import NSApp
+        prev, self._lent_policy = self._lent_policy, None
+        titled = 1 << 0                 # NSWindowStyleMaskTitled: a real window, not a panel
+        if any(w.isVisible() and w.styleMask() & titled for w in NSApp.windows()):
+            NSApp.setActivationPolicy_(prev)
 
     def _show(self, mode: str, width: float, text: str = "") -> None:
         v = self.view
         appearing = not self.panel.isVisible() or v.alpha_target == 0.0
         if not self.panel.isVisible():
             from AppKit import NSApp
+            self._borrow_accessory()                   # before the rebuild check below
             if NSApp.activationPolicy() != self._policy:
                 self._make_panel()
             self._place()
