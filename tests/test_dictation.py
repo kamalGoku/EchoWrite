@@ -277,4 +277,33 @@ good = lst == ["Zoya", "Final Cut", "Claude"] and d.hint_terms({"replacements": 
 print(("PASS" if good else "FAIL"), "hint_terms:", lst)
 good = "cache" in d.common_words() and "zoia" not in d.common_words(); ok &= good
 print(("PASS" if good else "FAIL"), "common words list loads")
+# Sounds: our own short files (tools/make_sounds.py), preloaded, never blocking the caller
+if not d.IS_WINDOWS:
+    import soundfile as _sf, time as _t
+    durs = {n: _sf.info(p).duration for n, p in d.SOUNDS.items() if p and p.endswith(".wav")}
+    good = set(durs) == {"start", "stop", "lock", "cancel", "paste"} and max(durs.values()) <= 0.2; ok &= good
+    print(("PASS" if good else "FAIL"), "own sounds, all <= 0.2 s:", {n: round(x, 3) for n, x in durs.items()})
+    d.preload_sounds(True)
+    t0 = _t.perf_counter(); d.play("paste", True); blocked = (_t.perf_counter() - t0) * 1000
+    good = blocked < 5 and d._LOADED.get("paste") is not None; ok &= good
+    print(("PASS" if good else "FAIL"), f"play() hands off to the sound thread ({blocked:.2f} ms)")
+    # Pill: borrows Accessory while showing (so it appears over other apps'
+    # full-screen windows) and gives Regular back only if the main window is open
+    from AppKit import NSApplication, NSApp, NSWindow, NSMakeRect, NSBackingStoreBuffered
+    import echowrite_dictation as _ed
+    NSApplication.sharedApplication()
+    def _pill_policy(window_open):
+        NSApp.setActivationPolicy_(0)
+        w = None
+        if window_open:
+            w = NSWindow.alloc().initWithContentRect_styleMask_backing_defer_(NSMakeRect(0, 0, 200, 100), 1 | 2, NSBackingStoreBuffered, False)
+            w.orderFront_(None)
+        p = _ed.DictationPill(); p.set_state("listening"); during = NSApp.activationPolicy()
+        p.view.alpha_target = 0.0; p._hidden(); after = NSApp.activationPolicy()
+        if w: w.orderOut_(None)
+        return during, after
+    good = _pill_policy(True) == (1, 0) and _pill_policy(False) == (1, 1); ok &= good
+    print(("PASS" if good else "FAIL"), "pill borrows Accessory over full screen, returns Regular only with the window open")
+    good = _ed.DictationPill().view.layer() is not None; ok &= good
+    print(("PASS" if good else "FAIL"), "pill view is layer-backed")
 print("ALL OK" if ok else "SOME FAILED"); sys.exit(0 if ok else 1)

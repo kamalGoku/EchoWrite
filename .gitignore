@@ -31,6 +31,8 @@ dist/
 # Recorded meetings (audio + transcripts + summaries are personal data)
 recordings/
 *.wav
+# …except the app's own dictation sounds (synthesised by tools/make_sounds.py)
+!assets/sounds/*.wav
 *.transcript.txt
 *.notes.txt
 *.speakers.json

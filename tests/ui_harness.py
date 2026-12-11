@@ -22,6 +22,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -31,6 +32,9 @@ import wave
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
+# A "slow tab" UI log line counts as an error only past this — a real stall,
+# not a slow CI runner (see handle()).
+SLOW_TAB_ERROR_MS = 3000
 
 STEPS = [  # (name, how to get there)
     ("recordings", "nav:recordings"),
@@ -144,10 +148,20 @@ def main() -> int:
 
     app.main_window = FakeWindow()
     errors: list[str] = []
+    notes: list[str] = []
 
     def handle(cmd: str, args: dict):
         if cmd == "log":                                # the UI reports its own JS errors this way
-            errors.append(f"ui log: {args.get('msg')}")
+            msg = str(args.get("msg"))
+            # "slow tab A -> B: N ms" (ui/app.js, > 120 ms) is a timing diagnostic
+            # for the real app, not a rendering error: CI's macOS runner crosses
+            # 120 ms on its own and failed every run on it (2026-12-11). Shown as
+            # a note; only a real stall (> SLOW_TAB_ERROR_MS) still fails.
+            m = re.match(r"slow tab .*?: (\d+) ms", msg)
+            if m and int(m.group(1)) <= SLOW_TAB_ERROR_MS:
+                notes.append(f"ui log: {msg}")
+            else:
+                errors.append(f"ui log: {msg}")
             return None
         if mb.IS_WINDOWS:
             import echowrite_shell_win as shell
@@ -256,6 +270,8 @@ def main() -> int:
     for form in sorted({str(app_dir), app_dir.as_uri(), json.dumps(str(app_dir))[1:-1]}, key=len, reverse=True):
         text = text.replace(form, "<APP>")                # comparable across runs
     (out / "snapshots.json").write_text(text, encoding="utf-8")
+    for n in notes:
+        print("NOTE", n)
     for e in errors:
         print("ERROR", e)
     print(f"{len(STEPS)} views rendered, {len(errors)} errors -> {out}")
