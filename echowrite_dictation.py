@@ -315,6 +315,61 @@ class NullPill:
         pass
 
 
+class PillHost:
+    """The pill, drawn by echowrite_pill_host.py in its own process (macOS).
+
+    Same API as DictationPill; each call is one line on the host's stdin. The
+    host is Accessory for its whole life, so the pill shows over other apps'
+    full-screen windows while this app stays Regular with its window open —
+    no Dock icon or window dropping out on every key press (which is what
+    flipping this app to Accessory while the pill showed did, 2026-12-11).
+    A host that died is restarted on the next call."""
+
+    def __init__(self, python: Path, script: Path, cwd: Path, env_fn: Callable[..., dict]) -> None:
+        self.python, self.script, self.cwd, self.env_fn = python, script, cwd, env_fn
+        self.proc: subprocess.Popen | None = None
+        self.state = "idle"
+        self._spawn()
+
+    def _spawn(self) -> None:
+        self.proc = subprocess.Popen(
+            [str(self.python), str(self.script)], stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, cwd=str(self.cwd),
+            env=self.env_fn(PYTHONUNBUFFERED="1"))
+
+    def _send(self, line: str) -> None:
+        for _ in range(2):                      # one restart if the host died
+            if self.proc is None or self.proc.poll() is not None:
+                self._spawn()
+            try:
+                self.proc.stdin.write((line.replace("\n", " ") + "\n").encode("utf-8"))
+                self.proc.stdin.flush()
+                return
+            except (BrokenPipeError, OSError):
+                self.proc = None
+
+    def set_state(self, state: str) -> None:
+        self.state = state
+        self._send(f"state {state}")
+
+    def level(self, rms: float) -> None:
+        if self.state in ("listening", "locked"):
+            self._send(f"level {rms:.5f}")
+
+    def flash(self, text: str, seconds: float = 2.2) -> None:
+        self._send(f"flash {seconds} {text}")
+
+    def close(self) -> None:
+        proc, self.proc = self.proc, None
+        if proc is None or proc.poll() is not None:
+            return
+        try:
+            proc.stdin.write(b"close\n")
+            proc.stdin.close()              # EOF ends the host
+        except OSError:
+            pass
+
+
 class DictationPill:
     """The recording indicator: a small dark capsule at the bottom of the
     screen with the mouse. Listening = live waveform bars that follow your
@@ -337,7 +392,6 @@ class DictationPill:
             self.view.layer().setOpacity_(0.0)
         self.view.on_hidden = self._hidden
         self.panel, self._policy = None, None
-        self._lent_policy = None        # the policy we switched away from to show (see _show)
         self._make_panel()
         self.timer = None
         self.state = "idle"
@@ -403,37 +457,12 @@ class DictationPill:
                 self.timer.invalidate()
                 self.timer = None
             self.view.mode = "hidden"
-            self._return_policy()
-
-    def _borrow_accessory(self) -> None:
-        """Become a menu-bar (Accessory) app while the pill shows. macOS draws a
-        Regular app's windows only on its own Spaces — so with the main window
-        open (which flips EchoWrite to Regular) the pill vanished over another
-        app's full-screen window, whatever its level or collection behaviour.
-        Electron does the same switch for its visibleOnFullScreen windows."""
-        from AppKit import NSApp
-        ACCESSORY, REGULAR = 1, 0
-        if self._lent_policy is None and NSApp.activationPolicy() == REGULAR:
-            self._lent_policy = REGULAR
-            NSApp.setActivationPolicy_(ACCESSORY)
-
-    def _return_policy(self) -> None:
-        """Back to Regular after the pill hides — but only if the main window is
-        still open (closing it already switched to Accessory on purpose)."""
-        if self._lent_policy is None:
-            return
-        from AppKit import NSApp
-        prev, self._lent_policy = self._lent_policy, None
-        titled = 1 << 0                 # NSWindowStyleMaskTitled: a real window, not a panel
-        if any(w.isVisible() and w.styleMask() & titled for w in NSApp.windows()):
-            NSApp.setActivationPolicy_(prev)
 
     def _show(self, mode: str, width: float, text: str = "") -> None:
         v = self.view
         appearing = not self.panel.isVisible() or v.alpha_target == 0.0
         if not self.panel.isVisible():
             from AppKit import NSApp
-            self._borrow_accessory()                   # before the rebuild check below
             if NSApp.activationPolicy() != self._policy:
                 self._make_panel()
             self._place()

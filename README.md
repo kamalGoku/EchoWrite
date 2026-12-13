@@ -472,6 +472,7 @@ EchoWrite/
 ├── echowrite_meetings.py      # call detection: which app holds the mic (identity only)
 ├── echowrite_dictate.py       # dictation daemon: fn gestures, mic, Parakeet, cleanup, Enhance, paste, history
 ├── echowrite_dictation.py     # app side of dictation: process service, recording pill, stats
+├── echowrite_pill_host.py     # the dictation pill in its own process (shows over full-screen apps)
 ├── echowrite_update.py        # Check for Updates (git fetch / pull from GitHub)
 ├── echowrite_*_win.py         # Windows shell, window, pill and helpers
 ├── install.sh / install.ps1   # one-command setup / update (Mac / Windows)

@@ -74,7 +74,7 @@ def tap_supported() -> bool:
     except ValueError:
         return False
     return (major, minor) >= (14, 2)
-from echowrite_dictation import DictationPill, DictationService, NullPill, dictation_stats
+from echowrite_dictation import DictationPill, DictationService, NullPill, PillHost, dictation_stats
 from echowrite_library import Library
 from echowrite_meetings import apps_using_mic, meeting_app
 from echowrite_voices import (VOICE_MODEL_PATH, VOICE_MODEL_URL, VOICES_FILE,
@@ -1110,13 +1110,21 @@ class EchoWriteApp(rumps.App):
         """Main thread (hopped by DictationService)."""
         if kind == "exited" and self.pill is not None:
             self.pill.set_state("idle")         # a crashed daemon must not leave the pill up
-        if self.pill is None and kind in ("state", "level", "hint", "pasted", "error"):
+        # "ready" too: the pill host is a process that takes ~0.5 s to start, so
+        # start it with the daemon rather than on the first key press.
+        if self.pill is None and kind in ("ready", "state", "level", "hint", "pasted", "error"):
             try:
                 if IS_WINDOWS:
                     from echowrite_pill_win import WinPill
                     self.pill = WinPill()
                 else:
-                    self.pill = DictationPill()
+                    try:
+                        # Its own always-Accessory process: shows over other apps'
+                        # full-screen windows without flipping this app (see PillHost).
+                        self.pill = PillHost(PYTHON, HERE / "echowrite_pill_host.py", HERE, _child_env)
+                    except Exception as e:  # noqa: BLE001
+                        print(f"pill host unavailable ({e}); drawing the pill in-process")
+                        self.pill = DictationPill()
             except Exception as e:  # noqa: BLE001
                 print(f"dictation pill unavailable: {e}")
                 return

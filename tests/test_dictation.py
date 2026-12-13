@@ -287,23 +287,26 @@ if not d.IS_WINDOWS:
     t0 = _t.perf_counter(); d.play("paste", True); blocked = (_t.perf_counter() - t0) * 1000
     good = blocked < 5 and d._LOADED.get("paste") is not None; ok &= good
     print(("PASS" if good else "FAIL"), f"play() hands off to the sound thread ({blocked:.2f} ms)")
-    # Pill: borrows Accessory while showing (so it appears over other apps'
-    # full-screen windows) and gives Regular back only if the main window is open
-    from AppKit import NSApplication, NSApp, NSWindow, NSMakeRect, NSBackingStoreBuffered
+    # Pill: drawn by its own always-Accessory host process, so it shows over
+    # other apps' full-screen windows while the app stays Regular (no Dock icon /
+    # window dropping out on every key press, which flipping the app did)
+    import os as _os, subprocess as _sp
+    from AppKit import NSApplication, NSApp
     import echowrite_dictation as _ed
-    NSApplication.sharedApplication()
-    def _pill_policy(window_open):
-        NSApp.setActivationPolicy_(0)
-        w = None
-        if window_open:
-            w = NSWindow.alloc().initWithContentRect_styleMask_backing_defer_(NSMakeRect(0, 0, 200, 100), 1 | 2, NSBackingStoreBuffered, False)
-            w.orderFront_(None)
-        p = _ed.DictationPill(); p.set_state("listening"); during = NSApp.activationPolicy()
-        p.view.alpha_target = 0.0; p._hidden(); after = NSApp.activationPolicy()
-        if w: w.orderOut_(None)
-        return during, after
-    good = _pill_policy(True) == (1, 0) and _pill_policy(False) == (1, 1); ok &= good
-    print(("PASS" if good else "FAIL"), "pill borrows Accessory over full screen, returns Regular only with the window open")
+    NSApplication.sharedApplication(); NSApp.setActivationPolicy_(0)
+    _here = Path(__file__).resolve().parents[1]
+    _h = _ed.PillHost(Path(sys.executable), _here / "echowrite_pill_host.py", _here,
+                      lambda **kw: dict(_os.environ, **kw))
+    _t.sleep(2.0); _h.set_state("listening"); _t.sleep(0.4)
+    _type = _sp.run(["lsappinfo", "info", "-only", "ApplicationType", str(_h.proc.pid)],
+                    capture_output=True, text=True).stdout
+    _pid = _h.proc.pid; _h.set_state("idle"); _h.close(); _t.sleep(1.0)
+    _gone = _sp.run(["kill", "-0", str(_pid)], capture_output=True).returncode != 0
+    good = "UIElement" in _type and NSApp.activationPolicy() == 0 and _gone; ok &= good
+    print(("PASS" if good else "FAIL"), "pill host is Accessory (UIElement), the app stays Regular, host exits on close:", _type.strip())
+    _p = _ed.DictationPill(); _p.set_state("listening")
+    good = NSApp.activationPolicy() == 0; ok &= good
+    print(("PASS" if good else "FAIL"), "an in-process pill never flips the app's policy")
     good = _ed.DictationPill().view.layer() is not None; ok &= good
     print(("PASS" if good else "FAIL"), "pill view is layer-backed")
 print("ALL OK" if ok else "SOME FAILED"); sys.exit(0 if ok else 1)
